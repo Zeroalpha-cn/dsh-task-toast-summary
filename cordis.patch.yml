@@ -12,3 +12,7 @@
         suppressTurnEndAfterAsk: false
         summaryChars: 80
         attentionGraceMs: 1500
+        completionDuration: short
+        attentionDuration: long
+        completionSound: default
+        attentionSound: reminder

@@ -2,6 +2,10 @@
  * Send one real toast through the plugin's own chain.
  *
  *   node tools/send-test-toast.mjs "测试一下"
+ *   node tools/send-test-toast.mjs "待处理提醒" --duration long --sound reminder
+ *
+ * --duration: short | long
+ * --sound: default | im | mail | reminder | sms | silent
  */
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -13,8 +17,20 @@ import {
 	scheduleClickToFocus
 } from '../lib/index.js';
 
-const body = process.argv.slice(2).join(' ').trim() || '这是一条测试通知';
-const config = normalizeConfig({});
+const args = process.argv.slice(2);
+let sound = '';
+let duration = '';
+const words = [];
+for (let i = 0; i < args.length; i += 1) {
+	if (args[i] === '--sound' && i + 1 < args.length) { sound = args[i + 1]; i += 1; continue; }
+	if (args[i] === '--duration' && i + 1 < args.length) { duration = args[i + 1]; i += 1; continue; }
+	words.push(args[i]);
+}
+const body = words.join(' ').trim() || '这是一条测试通知';
+const config = normalizeConfig({
+	...(sound ? { completionSound: sound } : {}),
+	...(duration ? { completionDuration: duration } : {})
+});
 const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.trim().length > 0
 	? process.env.DSH_HOME.trim()
 	: join(homedir(), '.dsh');
@@ -37,6 +53,11 @@ if (config.registerAppId) {
 }
 
 const notifier = createNotifier(config, {});
-notifier.notify({ title: config.title, body: `测试通知：${body}` });
-console.log('toast dispatched; check the bottom-right corner of Windows.');
+notifier.notify({
+	title: config.title,
+	body: `测试通知：${body}`,
+	duration: config.completionDuration,
+	sound: config.completionSound
+});
+console.log(`toast dispatched (${config.completionDuration}, ${config.completionSound}); check the bottom-right corner of Windows.`);
 setTimeout(() => process.exit(0), 2000);

@@ -147,6 +147,10 @@ await test('package identity and defaults', () => {
 	assert.equal(DEFAULT_CONFIG.title, 'DSH 任务提醒');
 	assert.equal(DEFAULT_CONFIG.summaryChars, 80);
 	assert.equal(DEFAULT_CONFIG.attentionGraceMs, 1500);
+	assert.equal(DEFAULT_CONFIG.completionDuration, 'short');
+	assert.equal(DEFAULT_CONFIG.attentionDuration, 'long');
+	assert.equal(DEFAULT_CONFIG.completionSound, 'default');
+	assert.equal(DEFAULT_CONFIG.attentionSound, 'reminder');
 	const cfg = normalizeConfig({ summaryChars: 9999, maxConcurrent: 99, enabled: 'false', title: '  ' });
 	assert.equal(cfg.summaryChars, 180);
 	assert.equal(cfg.maxConcurrent, 16);
@@ -154,6 +158,20 @@ await test('package identity and defaults', () => {
 	assert.equal(cfg.title, DEFAULT_CONFIG.title);
 	assert.equal(normalizeConfig({ attentionGraceMs: 99999 }).attentionGraceMs, 10000);
 	assert.equal(normalizeConfig({ attentionGraceMs: 'soon' }).attentionGraceMs, 1500);
+	const styled = normalizeConfig({
+		completionDuration: ' LONG ',
+		attentionDuration: 'forever',
+		completionSound: ' SILENT ',
+		attentionSound: 'Mail'
+	});
+	assert.equal(styled.completionDuration, 'long');
+	assert.equal(styled.attentionDuration, DEFAULT_CONFIG.attentionDuration);
+	assert.equal(styled.completionSound, 'silent');
+	assert.equal(styled.attentionSound, 'mail');
+	const invalidStyle = normalizeConfig({ completionSound: 'beep', attentionSound: 42, completionDuration: true });
+	assert.equal(invalidStyle.completionSound, DEFAULT_CONFIG.completionSound);
+	assert.equal(invalidStyle.attentionSound, DEFAULT_CONFIG.attentionSound);
+	assert.equal(invalidStyle.completionDuration, DEFAULT_CONFIG.completionDuration);
 });
 
 await test('textOfMessage ignores tool calls and reasoning', () => {
@@ -200,6 +218,13 @@ await test('XML escaping and protocol markup', () => {
 	assert.match(markup, /activationType="protocol" launch="dsh-task-toast-summary:\/\/focus"/);
 	assert.doesNotMatch(toastMarkup('T', 'B', false), /activationType/);
 	assert.match(toastMarkup('T', 'B', true, 'dsh-task-toast-summary://attention?id=abc'), /launch="dsh-task-toast-summary:\/\/attention\?id=abc"/);
+	const longReminder = toastMarkup('T', 'B', true, 'dsh-task-toast-summary://attention?id=abc', { duration: 'long', sound: 'reminder' });
+	assert.match(longReminder, /^<toast duration="long" activationType="protocol" launch="dsh-task-toast-summary:\/\/attention\?id=abc">/);
+	assert.match(longReminder, /<audio src="ms-winsoundevent:Notification\.Reminder" loop="false"\/><\/toast>$/);
+	const silentShort = toastMarkup('T', 'B', false, '', { duration: 'short', sound: 'silent' });
+	assert.match(silentShort, /^<toast duration="short"><visual>/);
+	assert.match(silentShort, /<audio silent="true"\/><\/toast>$/);
+	assert.doesNotMatch(toastMarkup('T', 'B', false, '', { duration: 'forever', sound: 'beep' }), /duration=|audio/);
 });
 
 await test('mount uses seams and global listeners', async () => {
@@ -232,9 +257,33 @@ await test('completed turn produces a summary toast', async () => {
 	assert.equal(shown.length, 1);
 	assert.equal(shown[0].title, 'DSH 任务提醒');
 	assert.equal(shown[0].body, '已完成：最终答复：接入完成。');
+	assert.equal(shown[0].duration, 'short');
+	assert.equal(shown[0].sound, 'default');
 	const completedToken = shown[0].launch.split('=')[1];
 	assert.equal(isAttentionToken(completedToken), true, 'completion toasts carry a one-shot session navigation token');
 	assert.deepEqual(runtime.attention.consume(completedToken), { sessionId: 's1', kind: 'completion' });
+});
+
+await test('completion and attention styles follow their own config and stay independent', async () => {
+	const { ctx, shown, emit } = mount({
+		enabled: true,
+		completionDuration: 'long',
+		completionSound: 'silent',
+		attentionDuration: 'short',
+		attentionSound: 'im'
+	});
+	emit('turn/start', { turn: 1 }, 1000);
+	emit('assistant/message', assistantEvent('自定义样式'), 2000);
+	emit('turn/end', { turn: 1, reason: { kind: 'completed' } }, 3000);
+	assert.deepEqual(shown.map(({ duration, sound }) => ({ duration, sound })), [{ duration: 'long', sound: 'silent' }]);
+	const pending = deferred();
+	ctx.emit('user-questions/request', { agent: human, questions: ['自定义提醒？'] }, () => pending.promise);
+	await sleep(15);
+	assert.deepEqual(shown.map(({ duration, sound }) => ({ duration, sound })), [
+		{ duration: 'long', sound: 'silent' },
+		{ duration: 'short', sound: 'im' }
+	]);
+	pending.resolve('pass');
 });
 
 await test('request observers run ahead of a claiming UI forwarder and see its pending outcome', async () => {
@@ -313,6 +362,8 @@ await test('pending question and approval notify once and preserve the exact wat
 	for (const item of shown) {
 		assert.match(item.launch, /^dsh-task-toast-summary:\/\/attention\?id=[0-9a-f]{36}$/);
 		assert.equal(isAttentionToken(item.launch.split('=')[1]), true);
+		assert.equal(item.duration, 'long');
+		assert.equal(item.sound, 'reminder');
 	}
 	assert.notEqual(shown[0].launch, shown[1].launch);
 	assert.equal(runtime.attention.pendingCount, 2);
@@ -427,8 +478,17 @@ await test('notifier writes escaped UTF-8 markup and a JSON sidecar', async () =
 	assert.match(calls[0].markup, /<text id="1">T&amp;T<\/text>/);
 	assert.match(calls[0].markup, /<text id="2">已完成：&lt;b&gt;<\/text>/);
 	assert.equal(calls[0].args[0], '-NoProfile');
+	notifier.notify({ title: 'T2', body: 'B2', duration: 'long', sound: 'reminder' });
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(calls.length, 2);
+	assert.match(calls[1].markup, /^<toast duration="long" activationType="protocol"/);
+	assert.match(calls[1].markup, /<audio src="ms-winsoundevent:Notification\.Reminder" loop="false"\/><\/toast>$/);
 	const files = readdirSync(join(scratch, 'spool-test'));
-	assert.equal(files.filter((file) => file.endsWith('.json')).length, 1);
+	const sidecars = files.filter((file) => file.endsWith('.json')).map((file) => JSON.parse(readFileSync(join(scratch, 'spool-test', file), 'utf8')));
+	assert.equal(sidecars.length, 2);
+	const styledSidecar = sidecars.find((item) => item.title === 'T2');
+	assert.equal(styledSidecar.duration, 'long');
+	assert.equal(styledSidecar.sound, 'reminder');
 	notifier.dispose();
 });
 

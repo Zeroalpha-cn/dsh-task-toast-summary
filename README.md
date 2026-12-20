@@ -52,6 +52,10 @@ dsh plugin --profile desktop add "<解压后的插件目录>"
     suppressTurnEndAfterAsk: false
     summaryChars: 80
     attentionGraceMs: 1500
+    completionDuration: short
+    attentionDuration: long
+    completionSound: default
+    attentionSound: reminder
 ```
 
 | 字段 | 默认 | 含义 |
@@ -62,6 +66,10 @@ dsh plugin --profile desktop add "<解压后的插件目录>"
 | `notifyOnApproval` | `true` | 权限申请仍等待人工处理时提醒一次 |
 | `suppressTurnEndAfterAsk` | `false` | `true` 表示本轮实际弹过询问/授权提醒后，不再弹该轮完成通知；很快被回答、没有实际提醒的请求不抑制完成通知 |
 | `attentionGraceMs` | `1500` | 等待多久仍无人处理才提醒，范围 0–10000 毫秒；`0` 表示请求仍未完成就尽快提醒 |
+| `completionDuration` | `short` | 完成通知的显示时长：`short`（系统默认短时）或 `long`（Windows 的 `long` 通常约 25 秒） |
+| `attentionDuration` | `long` | 提问/授权提醒的显示时长，取值同上；默认比完成通知停留更久 |
+| `completionSound` | `default` | 完成通知的提示音：`default`、`im`、`mail`、`reminder`、`sms` 或 `silent`（静音） |
+| `attentionSound` | `reminder` | 提问/授权提醒的提示音，取值同上；默认用 Reminder 提示音与完成通知区分 |
 | `summaryChars` | `80` | 摘要最多多少字（20–180） |
 | `detailChars` | `60` | 问题、工具名及申请原因合计最多多少字（20–180） |
 | `title` | `DSH 任务提醒` | 通知发送者显示名 |
@@ -70,6 +78,8 @@ dsh plugin --profile desktop add "<解压后的插件目录>"
 | `appId` | `Dsh.TaskToastSummary.Notify` | 通知署名 ID |
 | `icon` | `''` | 自定义图标路径，留空自动找 DSH 图标 |
 | `timeoutMs` / `maxConcurrent` / `log` / `probe` | `15000` / `3` / `true` / `false` | 通知进程超时、并发上限、诊断日志、事件探针 |
+
+声音和时长都由 Windows 弹窗自身播放/控制：`silent` 只静音该条通知，不是全局静音；如果系统通知声音被关闭，仍以系统设置为准。`long` 具体停留时间也受系统通知设置影响。
 
 ## 摘要是怎么来的
 
@@ -82,6 +92,7 @@ dsh plugin --profile desktop add "<解压后的插件目录>"
 ```bash
 node tools/smoke.mjs                 # 离线测试，不弹窗、不写注册表
 node tools/send-test-toast.mjs "测试" # 走插件自己的链路真弹一条
+node tools/send-test-toast.mjs "待处理提醒" --duration long --sound reminder
 ```
 
 真实弹窗测试若在 DSH 提供的终端环境中运行，会用 `DSH_NODE_EXECUTABLE` 保持点击目标正确；普通终端没有该信息时只发通知、不改点击协议。也可用 `DSH_TASK_TOAST_SUMMARY_TARGET` 显式指定 DSH 桌面版的可执行文件。
