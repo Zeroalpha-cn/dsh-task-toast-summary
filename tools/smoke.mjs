@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import vm from 'node:vm';
 
 import {
+	ATTENTION_TOAST_GROUP,
 	apply,
 	approvalBody,
 	completionBody,
@@ -24,6 +25,7 @@ import {
 	preview,
 	questionBody,
 	textOfMessage,
+	toastTagForAttention,
 	toastMarkup,
 	xmlText
 } from '../lib/index.js';
@@ -114,11 +116,13 @@ function makeCtx() {
 function mount(config, sessionHeader = { id: 's1', cwd: 'C:\\work\\demo' }) {
 	const ctx = makeCtx();
 	const shown = [];
+	const dismissed = [];
 	const calls = { click: [], brand: [] };
 	let disposeCalls = 0;
 	const notifier = {
 		notify: (input) => shown.push(input),
 		notifyWhenReady: (input) => { shown.push(input); return Promise.resolve(true); },
+		dismissAttention: (tag) => { dismissed.push(tag); return true; },
 		dispose: () => { disposeCalls += 1; }
 	};
 	const runtime = apply(ctx, { attentionGraceMs: 0, ...config }, {
@@ -128,7 +132,7 @@ function mount(config, sessionHeader = { id: 's1', cwd: 'C:\\work\\demo' }) {
 	});
 	const session = { id: 's1', header: sessionHeader };
 	const emit = (type, data, time = 1000) => ctx.emit('session/event', session, { type, data, time });
-	return { ctx, shown, calls, runtime, session, emit, notifier, disposeCalls: () => disposeCalls };
+	return { ctx, shown, dismissed, calls, runtime, session, emit, notifier, disposeCalls: () => disposeCalls };
 }
 
 function assistantEvent(content, time = 1000) {
@@ -151,6 +155,11 @@ await test('package identity and defaults', () => {
 	assert.equal(DEFAULT_CONFIG.attentionDuration, 'long');
 	assert.equal(DEFAULT_CONFIG.completionSound, 'default');
 	assert.equal(DEFAULT_CONFIG.attentionSound, 'reminder');
+	assert.equal(DEFAULT_CONFIG.dismissResolvedAttention, true);
+	assert.equal(normalizeConfig({ dismissResolvedAttention: false }).dismissResolvedAttention, false);
+	assert.equal(normalizeConfig({ dismissResolvedAttention: 'no' }).dismissResolvedAttention, true);
+	assert.equal(toastTagForAttention('a'.repeat(36)), 'dsh' + 'a'.repeat(12));
+	assert.equal(toastTagForAttention('not-a-token'), undefined);
 	const cfg = normalizeConfig({ summaryChars: 9999, maxConcurrent: 99, enabled: 'false', title: '  ' });
 	assert.equal(cfg.summaryChars, 180);
 	assert.equal(cfg.maxConcurrent, 16);
@@ -375,6 +384,94 @@ await test('pending question and approval notify once and preserve the exact wat
 	assert.equal(runtime.attention.tokenCount, 2, 'navigation tokens stay usable after the requests are answered');
 });
 
+await test('resolved approval and question each dismiss only their own tagged attention toast', async () => {
+	const { ctx, shown, dismissed, runtime } = mount({ enabled: true, attentionGraceMs: 0 });
+	const question = deferred();
+	const approval = deferred();
+	ctx.emit('user-questions/request', { agent: human, questions: ['继续？'] }, () => question.promise);
+	ctx.emit('approval/request', { agent: human, toolName: 'bash' }, () => approval.promise);
+	await sleep(15);
+	assert.equal(shown.length, 2);
+	assert.equal(dismissed.length, 0, 'pending requests keep their reminders');
+	for (const item of shown) {
+		assert.equal(item.dismissible, true);
+		assert.equal(item.tag, toastTagForAttention(item.launch.split('=')[1]));
+		assert.match(item.tag, /^dsh[0-9a-f]{12}$/);
+		assert.equal(item.tag.length, 15);
+	}
+	assert.notEqual(shown[0].tag, shown[1].tag);
+	const [questionTag, approvalTag] = shown.map((item) => item.tag);
+	question.resolve('pass');
+	await sleep(5);
+	assert.deepEqual(dismissed, [questionTag], 'answering the question must not dismiss the approval reminder');
+	assert.deepEqual(runtime.attention.consume(shown[0].launch.split('=')[1]), { sessionId: 's1', kind: 'question' }, 'dismissal must not consume the click token');
+	approval.resolve('allowed-once');
+	await sleep(5);
+	assert.deepEqual(dismissed, [questionTag, approvalTag]);
+	ctx.dispose();
+});
+
+await test('the dismissal switch is opt-out and completion toasts never join it', async () => {
+	const off = mount({ enabled: true, attentionGraceMs: 0, dismissResolvedAttention: false });
+	const request = deferred();
+	off.ctx.emit('approval/request', { agent: human, toolName: 'bash' }, () => request.promise);
+	await sleep(15);
+	assert.equal(off.shown.length, 1);
+	assert.equal('tag' in off.shown[0], false);
+	assert.equal('dismissible' in off.shown[0], false);
+	request.resolve('allowed-once');
+	await sleep(5);
+	assert.deepEqual(off.dismissed, [], 'disabled auto-dismiss leaves the old notification alone');
+	off.ctx.dispose();
+
+	const on = mount({ enabled: true, attentionGraceMs: 0 });
+	on.emit('turn/start', { turn: 1 }, 1000);
+	on.emit('assistant/message', assistantEvent('完成了'), 2000);
+	on.emit('turn/end', { turn: 1, reason: { kind: 'completed' } }, 3000);
+	const task = deferred();
+	on.ctx.emit('approval/request', { agent: human, toolName: 'bash' }, () => task.promise);
+	await sleep(15);
+	const completion = on.shown.find((item) => item.body.startsWith('已完成：'));
+	const reminder = on.shown.find((item) => item.body.startsWith('需要授权：'));
+	assert.equal(completion.dismissible, undefined);
+	assert.equal('tag' in completion, false);
+	assert.equal(reminder.dismissible, true);
+	task.resolve('allowed-once');
+	await sleep(5);
+	assert.deepEqual(on.dismissed, [reminder.tag]);
+	on.ctx.dispose();
+});
+
+await test('quickly answered or rejected requests fire and dismiss exactly once, only after a toast showed', async () => {
+	const tracker = createAttentionTracker({ graceMs: 30 });
+	let early = 0;
+	const quick = deferred();
+	tracker.watch({}, { enabled: true, kind: 'approval', onAttention: () => { early += 1; return { dismiss() { early += 100; } }; }, onResolved: () => { early += 10; } }, quick.promise);
+	quick.resolve('fast');
+	await sleep(45);
+	assert.equal(early, 0, 'a request answered during the grace period never gets a toast or a dismissal');
+
+	let handleA;
+	let callsA = 0;
+	const a = deferred();
+	tracker.watch({}, { enabled: true, sessionId: 's1', kind: 'approval', onAttention: () => (handleA = { tag: 'dsh' + 'a'.repeat(12) }), onResolved: (handle) => { assert.equal(handle, handleA); callsA += 1; } }, a.promise);
+	await sleep(45);
+	a.resolve('allowed-once');
+	await sleep(5);
+	a.resolve('allowed-once');
+	assert.equal(callsA, 1);
+	assert.equal(handleA.tag, 'dsh' + 'a'.repeat(12));
+
+	let callsB = 0;
+	const b = deferred();
+	tracker.watch({}, { enabled: true, sessionId: 's2', kind: 'question', onAttention: () => ({ tag: 'dsh' + 'b'.repeat(12) }), onResolved: () => { callsB += 1; } }, b.promise);
+	await sleep(45);
+	b.reject(new Error('cancelled'));
+	await sleep(5);
+	assert.equal(callsB, 1, 'a rejected/cancelled request also withdraws its stale reminder');
+	tracker.dispose();
+});
+
 await test('quick automatic answers do not notify or suppress the completion toast', async () => {
 	const { ctx, shown, emit } = mount({ enabled: true, suppressTurnEndAfterAsk: true });
 	emit('turn/start', { turn: 1 }, 1000);
@@ -490,6 +587,119 @@ await test('notifier writes escaped UTF-8 markup and a JSON sidecar', async () =
 	assert.equal(styledSidecar.duration, 'long');
 	assert.equal(styledSidecar.sound, 'reminder');
 	notifier.dispose();
+});
+
+function fakeToastChild() {
+	const handlers = new Map();
+	return {
+		on(event, handler) { handlers.set(event, handler); },
+		emit(event, ...args) { const handler = handlers.get(event); if (handler) handler(...args); },
+		kill() {}
+	};
+}
+
+await test('notifier tags and holds an attention toast, then signals only that toast', async () => {
+	const calls = [];
+	const children = [];
+	let spawnCalls = 0;
+	const notifier = createNotifier(normalizeConfig({}), {
+		spawn: (command, args) => { spawnCalls += 1; const child = fakeToastChild(); children.push(child); calls.push({ command, args }); return child; },
+		logger: () => {},
+		scriptPath: join(scratch, 'lib', 'notify.ps1'),
+		dismissScriptPath: join(scratch, 'lib', 'dismiss.ps1'),
+		powershell: 'stub-powershell',
+		payloadDir: join(scratch, 'spool-dismiss')
+	});
+	const tag = 'dsh' + '1'.repeat(12);
+	notifier.notify({ title: 'Approval', body: '需要授权：bash', duration: 'long', sound: 'reminder', tag, dismissible: true });
+	assert.equal(calls.length, 1);
+	assert.equal(notifier.inflight.size, 0, 'held attention helpers do not consume normal toast slots');
+	assert.equal(notifier.heldChildren.size, 1);
+	const arg = (name) => calls[0].args[calls[0].args.indexOf(name) + 1];
+	assert.equal(arg('-Tag'), tag);
+	assert.equal(arg('-Group'), ATTENTION_TOAST_GROUP);
+	assert.equal(arg('-OwnerPid'), String(process.pid));
+	const signalPath = arg('-DismissFile');
+	assert.equal(existsSync(signalPath), false);
+	assert.equal(notifier.dismissAttention(tag), true);
+	assert.equal(readFileSync(signalPath, 'utf8'), 'dismiss\n');
+	assert.equal(notifier.dismissAttention(tag), true, 'dismissal is idempotent');
+	assert.equal(spawnCalls, 1, 'no fallback process is needed while the held helper receives the signal');
+	children[0].emit('exit', 0, null);
+	assert.equal(notifier.heldChildren.size, 0);
+	assert.equal(notifier.dismissAttention(tag), false, 'a finished dismissal is retired');
+	notifier.dispose();
+});
+
+await test('a request resolved before the toast is ready cancels it instead of showing then missing the dismissal', async () => {
+	let releaseReady;
+	const ready = new Promise((resolve) => { releaseReady = resolve; });
+	let spawns = 0;
+	const notifier = createNotifier(normalizeConfig({}), {
+		ready: () => ready,
+		spawn: () => { spawns += 1; return fakeToastChild(); },
+		logger: () => {},
+		scriptPath: join(scratch, 'lib', 'notify.ps1'),
+		dismissScriptPath: join(scratch, 'lib', 'dismiss.ps1'),
+		powershell: 'stub-powershell',
+		payloadDir: join(scratch, 'spool-ready-dismiss')
+	});
+	const tag = 'dsh' + '2'.repeat(12);
+	const queued = notifier.notifyWhenReady({ title: 'Approval', body: '需要授权：bash', tag, dismissible: true });
+	assert.equal(notifier.dismissAttention(tag), true);
+	releaseReady();
+	assert.equal(await queued, true);
+	assert.equal(spawns, 0, 'a pre-dismissed attention toast must never appear');
+	notifier.dispose();
+});
+
+await test('an attention helper that exited early falls back to targeted history removal', async () => {
+	const calls = [];
+	const children = [];
+	const spawnStub = (command, args) => { const child = fakeToastChild(); children.push(child); calls.push({ command, args }); return child; };
+	const notifier = createNotifier(normalizeConfig({}), {
+		spawn: spawnStub,
+		logger: () => {},
+		scriptPath: join(scratch, 'lib', 'notify.ps1'),
+		dismissScriptPath: join(scratch, 'lib', 'dismiss.ps1'),
+		powershell: 'stub-powershell',
+		payloadDir: join(scratch, 'spool-fallback-dismiss')
+	});
+	const tag = 'dsh' + '3'.repeat(12);
+	notifier.notify({ title: 'Approval', body: '需要授权：bash', tag, dismissible: true });
+	children[0].emit('exit', 0, null);
+	assert.equal(notifier.heldChildren.size, 0);
+	assert.equal(notifier.dismissAttention(tag), true);
+	assert.equal(calls.length, 2);
+	const fallback = calls[1].args;
+	const arg = (name) => fallback[fallback.indexOf(name) + 1];
+	assert.equal(arg('-File'), join(scratch, 'lib', 'dismiss.ps1'));
+	assert.equal(arg('-Tag'), tag);
+	assert.equal(arg('-Group'), ATTENTION_TOAST_GROUP);
+	assert.equal(arg('-AppId'), 'Dsh.TaskToastSummary.Notify');
+	children[1].emit('exit', 0, null);
+	assert.equal(notifier.dismissAttention(tag), false);
+	notifier.dispose();
+});
+
+await test('notifier disposal kills held attention helpers and clears their timers', async () => {
+	let kills = 0;
+	const child = { on() {}, kill() { kills += 1; } };
+	const notifier = createNotifier(normalizeConfig({}), {
+		spawn: () => child,
+		logger: () => {},
+		scriptPath: join(scratch, 'lib', 'notify.ps1'),
+		dismissScriptPath: join(scratch, 'lib', 'dismiss.ps1'),
+		powershell: 'stub-powershell',
+		payloadDir: join(scratch, 'spool-held-dispose')
+	});
+	const tag = 'dsh' + '4'.repeat(12);
+	notifier.notify({ title: 'Approval', body: '需要授权：bash', tag, dismissible: true });
+	assert.equal(notifier.heldChildren.size, 1);
+	notifier.dispose();
+	assert.equal(kills, 1);
+	assert.equal(notifier.heldChildren.size, 0);
+	assert.equal(notifier.dismissAttention(tag), false);
 });
 
 await test('notifier disposal kills work and ignores a late ready signal', async () => {

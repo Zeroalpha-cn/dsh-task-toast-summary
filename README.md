@@ -2,7 +2,7 @@
 
 给 **DeepSeek Harness 桌面版** 加一个右下角通知：一轮任务跑完时，弹窗会告诉你**刚完成了什么**。有权限申请或问题仍在等你处理时，即使你正在别的应用里或看着别的会话，也会提醒。
 
-GitHub 仓库：<https://github.com/Zeroalpha-cn/dsh-task-toast-summary> · [下载 v1.0.4 安装包](https://github.com/Zeroalpha-cn/dsh-task-toast-summary/releases/download/v1.0.4/dsh-task-toast-summary-1.0.4.zip)
+GitHub 仓库：<https://github.com/Zeroalpha-cn/dsh-task-toast-summary> · [下载 v1.1.0 安装包](https://github.com/Zeroalpha-cn/dsh-task-toast-summary/releases/download/v1.1.0/dsh-task-toast-summary-1.1.0.zip)
 
 > **安装时请先看 [INSTALL.md](INSTALL.md)。** 解压后的目录应叫 `dsh-task-toast-summary`，不要放到 `.dsh\profiles\desktop` 里面，也不要给目录名加版本号。
 
@@ -15,6 +15,8 @@ GitHub 仓库：<https://github.com/Zeroalpha-cn/dsh-task-toast-summary> · [下
 | 模型申请权限 | DSH 任务提醒 | `需要授权：<工具名> · <申请原因>` |
 
 询问和授权采用**延迟确认**：请求到达后先等 `attentionGraceMs`（默认 1.5 秒）。期间已经回答、被自动处理、被取消或没有可用回答器，就不提醒；到时仍在等人工，才弹一次。每个请求最多一条提醒，不重复。
+
+如果提问或授权提醒已经弹出，之后你在 DSH 会话界面里直接处理了这个请求（同意、拒绝、回答或取消），插件会自动收起**对应的那一条** Windows 横幅，并从操作中心移除；不需要再手动关通知，也不会误关仍在等待处理的其他提醒。这不是替你点击弹窗，也不会替你批准或回答，只是观察到请求已经结束后做清理。想恢复旧行为可在配置里设 `dismissResolvedAttention: false`。
 
 例如：
 
@@ -56,6 +58,7 @@ dsh plugin --profile desktop add "<解压后的插件目录>"
     attentionDuration: long
     completionSound: default
     attentionSound: reminder
+    dismissResolvedAttention: true
 ```
 
 | 字段 | 默认 | 含义 |
@@ -70,6 +73,7 @@ dsh plugin --profile desktop add "<解压后的插件目录>"
 | `attentionDuration` | `long` | 提问/授权提醒的显示时长，取值同上；默认比完成通知停留更久 |
 | `completionSound` | `default` | 完成通知的提示音：`default`、`im`、`mail`、`reminder`、`sms` 或 `silent`（静音） |
 | `attentionSound` | `reminder` | 提问/授权提醒的提示音，取值同上；默认用 Reminder 提示音与完成通知区分 |
+| `dismissResolvedAttention` | `true` | 提问/授权请求在 DSH 界面中处理完后，自动关闭对应提醒并从操作中心移除；`false` 保留旧行为。只影响已经弹出且对应请求的提醒 |
 | `summaryChars` | `80` | 摘要最多多少字（20–180） |
 | `detailChars` | `60` | 问题、工具名及申请原因合计最多多少字（20–180） |
 | `title` | `DSH 任务提醒` | 通知发送者显示名 |
@@ -77,7 +81,7 @@ dsh plugin --profile desktop add "<解压后的插件目录>"
 | `registerAppId` | `true` | 注册通知署名，避免显示成 Windows PowerShell |
 | `appId` | `Dsh.TaskToastSummary.Notify` | 通知署名 ID |
 | `icon` | `''` | 自定义图标路径，留空自动找 DSH 图标 |
-| `timeoutMs` / `maxConcurrent` / `log` / `probe` | `15000` / `3` / `true` / `false` | 通知进程超时、并发上限、诊断日志、事件探针 |
+| `timeoutMs` / `maxConcurrent` / `log` / `probe` | `15000` / `3` / `true` / `false` | 普通一次性通知的进程超时、并发上限，以及诊断日志、事件探针；等待被收起或处理的提醒使用自己的常驻助手，不占普通通知的并发名额 |
 
 声音和时长都由 Windows 弹窗自身播放/控制：`silent` 只静音该条通知，不是全局静音；如果系统通知声音被关闭，仍以系统设置为准。`long` 具体停留时间也受系统通知设置影响。
 
@@ -102,10 +106,10 @@ node tools/send-test-toast.mjs "待处理提醒" --duration long --sound reminde
 - 在 `%USERPROFILE%\.dsh\dsh-task-toast-summary\` 写诊断日志、通知暂存、点击处理器副本，以及只含随机点击令牌的临时交接文件。
 - 在 `HKCU\Software\Classes\AppUserModelId\Dsh.TaskToastSummary.Notify` 写显示名和图标，让通知署名不是 PowerShell。
 - 在 `HKCU\Software\Classes\dsh-task-toast-summary` 注册点击协议，实现点横幅拉起窗口。
-- 每次通知启动一个 `powershell.exe`（约 1 秒），用完即退，最多 3 个并发。
+- 普通通知每次启动一个 `powershell.exe`（约 1 秒）并退出，最多 3 个并发；可自动收起的提问/授权提醒会保留一个轻量 PowerShell 助手，持有该条 `ToastNotification` 直到请求处理完或被关闭，再用它收起屏幕横幅并从操作中心删除，随后退出。插件停用或重载时会终止自己的助手；通过关闭按钮或等待自然消失的提醒也会被清理。
 - 插件热重载或停用时注销自己的监听、取消尚未发送的通知；不会因多次重载而重复弹窗。
 - 在 DSH 现有的本机 Web 服务注册同源路由 `POST /dsh-task-toast-summary/attention-click`，使用仅限一次性令牌的匿名准入以兼容桌面版的 IPC fetch 桥；DSH 的来源检查仍然生效。它把有效期内（24 小时）尚未使用的随机点击令牌一次性换成对应会话的 ID，桌面版 Client 随后调用公开的会话导航入口。令牌只够查看一个会话，不授予审批或回答权限。Client 只在 DSH 窗口可见且聚焦时轮询，不新开端口。
-- **不联网、不需要管理员权限、不干预审批或提问结果。**
+- **不联网、不需要管理员权限、不干预审批或提问结果。** 自动收起只在请求已经结束后清理对应提醒，不读取或替代你的选择。
 
 关掉署名：`registerAppId: false`；关掉点击激活：`focusOnClick: false`。
 

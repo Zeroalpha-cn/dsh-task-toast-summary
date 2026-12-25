@@ -5,7 +5,14 @@
 # Invocation:
 #   powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass `
 #     -File notify.ps1 -Markup <toast.xml> [-AppId <aumid>] [-Result <result.txt>] `
-#     [-SkipIfIdleBelowMs <n>]
+#     [-SkipIfIdleBelowMs <n>] [-Tag <tag>] [-Group <group>] `
+#     [-DismissFile <signal.txt>] [-OwnerPid <pid>]
+#
+# A dismissible attention toast supplies -Tag/-Group and -DismissFile. Its
+# PowerShell helper keeps the original ToastNotification object alive until the
+# signal file appears, then calls ToastNotifier.Hide to clear the on-screen
+# banner and History.Remove to clear Action Center. The default path (no
+# -DismissFile) still shows and exits after about one second.
 #
 # -Markup is a UTF-8 file holding ready-made toast markup the plugin built:
 #   <toast><visual><binding template="ToastText02">
@@ -30,7 +37,11 @@ param(
   [Parameter(Mandatory = $true)][string]$Markup,
   [string]$AppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe',
   [string]$Result = '',
-  [string]$SkipIfIdleBelowMs = ''
+  [string]$SkipIfIdleBelowMs = '',
+  [string]$Tag = '',
+  [string]$Group = '',
+  [string]$DismissFile = '',
+  [int]$OwnerPid = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,6 +52,16 @@ function Write-Result([string]$text) {
     Set-Content -LiteralPath $Result -Value $text -Encoding UTF8 -ErrorAction Stop
   } catch {
     # The result note is best-effort only.
+  }
+}
+
+function Test-OwnerAlive {
+  if ($OwnerPid -le 0) { return $true }
+  try {
+    $null = Get-Process -Id $OwnerPid -ErrorAction Stop
+    return $true
+  } catch {
+    return $false
   }
 }
 
@@ -88,18 +109,66 @@ public static uint IdleMilliseconds() {
   }
 }
 
+# An attention request may settle while this helper is still starting up. Do
+# not show a toast that already has a dismissal signal waiting for it.
+if ($DismissFile -ne '' -and (Test-Path -LiteralPath $DismissFile)) {
+  Write-Result 'dismissed-before-show'
+  exit 0
+}
+
 try {
   $text = Get-Content -LiteralPath $Markup -Raw -Encoding UTF8
   $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
   $xml.LoadXml($text)
   $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
-  # A fresh tag per toast keeps Windows from collapsing repeated reminders into
-  # one grouped entry.
-  $toast.Tag = 'dsh' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
+  if ($Tag -ne '') {
+    if ($Tag.Length -gt 16 -or $Tag -notmatch '^[A-Za-z0-9._-]+$') {
+      Write-Result 'invalid-tag'
+      exit 1
+    }
+    $toast.Tag = $Tag
+  } else {
+    # A fresh tag per toast keeps Windows from collapsing repeated reminders
+    # into one grouped entry.
+    $toast.Tag = 'dsh' + [Guid]::NewGuid().ToString('N').Substring(0, 12)
+  }
+  if ($Group -ne '') {
+    if ($Group.Length -gt 64 -or $Group -notmatch '^[A-Za-z0-9._-]+$') {
+      Write-Result 'invalid-group'
+      exit 1
+    }
+    $toast.Group = $Group
+  }
   # An explicit AppUserModelID is required: the parameterless overload throws
   # 0x80070490 ("element not found") under Windows PowerShell 5.1.
-  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($AppId).Show($toast)
+  $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($AppId)
+  $notifier.Show($toast)
   Write-Result 'shown'
+
+  if ($DismissFile -ne '') {
+    while (-not (Test-Path -LiteralPath $DismissFile)) {
+      if (-not (Test-OwnerAlive)) {
+        Write-Result 'attention-owner-gone'
+        exit 0
+      }
+      Start-Sleep -Milliseconds 100
+    }
+    $hideError = ''
+    try { $notifier.Hide($toast) } catch { $hideError = $_.Exception.Message }
+    try {
+      [Windows.UI.Notifications.ToastNotificationManager]::History.Remove($toast.Tag, $toast.Group, $AppId)
+    } catch {
+      Write-Result ('dismiss-failed: ' + $_.Exception.Message + ' (hide: ' + $hideError + ')')
+      exit 1
+    }
+    if ($hideError -ne '') {
+      Write-Result ('dismissed-with-hide-warning: ' + $hideError)
+    } else {
+      Write-Result 'dismissed'
+    }
+    exit 0
+  }
+
   exit 0
 } catch {
   Write-Result ('show-failed: ' + $_.Exception.Message)

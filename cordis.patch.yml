@@ -16,3 +16,4 @@
         attentionDuration: long
         completionSound: default
         attentionSound: reminder
+        dismissResolvedAttention: true

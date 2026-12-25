@@ -1,4 +1,4 @@
-# 安装 dsh-task-toast-summary 1.0.4
+# 安装 dsh-task-toast-summary 1.1.0
 
 面向 **DeepSeek Harness 官方桌面版（Windows）**，按 DSH `0.3.0-rc.4` 系列接口核对。不需要管理员权限，也不需要联网。
 
@@ -14,7 +14,7 @@
 ## 最简单的安装方法
 
 1. **完全退出 DSH 桌面版**（托盘图标也要退出）。
-2. 把 `dsh-task-toast-summary-1.0.4.zip` 解压到一个固定且不会被清理的位置，例如：`C:\DSHPlugins\dsh-task-toast-summary`。解压后该目录里应直接看到 `package.json`、`install.cmd` 和 `lib`。
+2. 把 `dsh-task-toast-summary-1.1.0.zip` 解压到一个固定且不会被清理的位置，例如：`C:\DSHPlugins\dsh-task-toast-summary`。解压后该目录里应直接看到 `package.json`、`install.cmd` 和 `lib`。
 3. 双击解压目录里的 **`install.cmd`**。它会调用 DSH 的官方命令，把当前目录作为本地插件登记到 desktop profile。
 4. 脚本结束后重新打开 DSH 桌面版，在「插件」里确认出现 `dsh-task-toast-summary`，且不再显示「包不可用」。
 
@@ -36,7 +36,7 @@ dsh plugin --profile desktop add "C:\DSHPlugins\dsh-task-toast-summary"
 
 ## 验证
 
-- 插件页应显示 `dsh-task-toast-summary-1.0.4`（标识仍是 `dsh-task-toast-summary`），状态正常。
+- 插件页应显示 `dsh-task-toast-summary-1.1.0`（标识仍是 `dsh-task-toast-summary`），状态正常。
 - 让 DSH 完成一个小任务，右下角应出现「DSH 任务提醒」；点击通知应打开产生该通知的会话。
 - 在解压目录里也可以运行 `node tools/send-test-toast.mjs "测试一下"` 发一条测试通知。
 - 如果系统通知被关闭，到 Windows「设置 → 系统 → 通知」允许「DSH 任务提醒」。
