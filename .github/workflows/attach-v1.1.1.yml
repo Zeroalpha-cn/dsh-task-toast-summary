@@ -1,0 +1,19 @@
+name: Attach v1.1.1 installer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify installer checksum
+        run: echo 'a6215a3b7e8b38e67a563a82f42d3005ca6569cbe1ba0014d2bcbebd817c145f  dist/dsh-task-toast-summary-1.1.1.zip' | sha256sum -c -
+      - name: Upload installer to v1.1.1 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload v1.1.1 dist/dsh-task-toast-summary-1.1.1.zip --clobber
