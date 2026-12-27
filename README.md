@@ -2,7 +2,7 @@
 
 给 **DeepSeek Harness 桌面版** 加一个右下角通知：一轮任务跑完时，弹窗会告诉你**刚完成了什么**。有权限申请或问题仍在等你处理时，即使你正在别的应用里或看着别的会话，也会提醒。
 
-GitHub 仓库：<https://github.com/Zeroalpha-cn/dsh-task-toast-summary> · [下载 v1.1.0 安装包](https://github.com/Zeroalpha-cn/dsh-task-toast-summary/releases/download/v1.1.0/dsh-task-toast-summary-1.1.0.zip)
+GitHub 仓库：<https://github.com/Zeroalpha-cn/dsh-task-toast-summary> · [下载 v1.1.1 安装包](https://github.com/Zeroalpha-cn/dsh-task-toast-summary/releases/download/v1.1.1/dsh-task-toast-summary-1.1.1.zip)
 
 > **安装时请先看 [INSTALL.md](INSTALL.md)。** 解压后的目录应叫 `dsh-task-toast-summary`，不要放到 `.dsh\profiles\desktop` 里面，也不要给目录名加版本号。
 
@@ -30,6 +30,8 @@ GitHub 仓库：<https://github.com/Zeroalpha-cn/dsh-task-toast-summary> · [下
 同一个授权请求被重复投递时只提醒一次；同一个 step 内不同的授权请求会分别提醒，不会吞掉后续待办。
 
 ## 安装
+
+兼容 **DSH `0.3.0-rc.4` 系列与 `0.4.0-rc.1`**。如果 DSH 升级后插件突然不弹窗、插件页显示版本不兼容，请更新到本版。
 
 见压缩包里的 `INSTALL.md`。要点：装到 **desktop** profile，用桌面版自带的 dsh 命令：
 

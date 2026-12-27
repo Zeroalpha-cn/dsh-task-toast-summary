@@ -148,6 +148,9 @@ function assistantEvent(content, time = 1000) {
 
 await test('package identity and defaults', () => {
 	assert.equal(name, 'dsh-task-toast-summary');
+	const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+	assert.equal(manifest.version, '1.1.1');
+	assert.equal(manifest.engines.dsh, '^0.3.0-rc.4 || ^0.4.0-rc.1', 'the DSH compatibility range must keep the 0.4 plugin surface enabled');
 	assert.equal(DEFAULT_CONFIG.title, 'DSH 任务提醒');
 	assert.equal(DEFAULT_CONFIG.summaryChars, 80);
 	assert.equal(DEFAULT_CONFIG.attentionGraceMs, 1500);
