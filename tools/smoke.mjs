@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import vm from 'node:vm';
 
 import {
@@ -36,6 +37,7 @@ import {
 	createAttentionTracker,
 	isAttentionToken
 } from '../lib/attention.js';
+import { createForegroundMonitor } from '../lib/display-state.js';
 
 const scratch = mkdtempSync(join(tmpdir(), 'dsh-task-toast-summary-smoke-'));
 process.env.DSH_HOME = scratch;
@@ -149,7 +151,7 @@ function assistantEvent(content, time = 1000) {
 await test('package identity and defaults', () => {
 	assert.equal(name, 'dsh-task-toast-summary');
 	const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-	assert.equal(manifest.version, '1.1.1');
+	assert.equal(manifest.version, '1.2.0');
 	assert.equal(manifest.engines.dsh, '^0.3.0-rc.4 || ^0.4.0-rc.1', 'the DSH compatibility range must keep the 0.4 plugin surface enabled');
 	assert.equal(DEFAULT_CONFIG.title, 'DSH 任务提醒');
 	assert.equal(DEFAULT_CONFIG.summaryChars, 80);
@@ -159,6 +161,9 @@ await test('package identity and defaults', () => {
 	assert.equal(DEFAULT_CONFIG.completionSound, 'default');
 	assert.equal(DEFAULT_CONFIG.attentionSound, 'reminder');
 	assert.equal(DEFAULT_CONFIG.dismissResolvedAttention, true);
+	assert.equal(DEFAULT_CONFIG.fullscreenOverlay, false);
+	assert.equal(DEFAULT_CONFIG.fullscreenOverlayMs, 6000);
+	assert.equal(DEFAULT_CONFIG.fullscreenOverlayCorner, 'top-right');
 	assert.equal(normalizeConfig({ dismissResolvedAttention: false }).dismissResolvedAttention, false);
 	assert.equal(normalizeConfig({ dismissResolvedAttention: 'no' }).dismissResolvedAttention, true);
 	assert.equal(toastTagForAttention('a'.repeat(36)), 'dsh' + 'a'.repeat(12));
@@ -170,6 +175,12 @@ await test('package identity and defaults', () => {
 	assert.equal(cfg.title, DEFAULT_CONFIG.title);
 	assert.equal(normalizeConfig({ attentionGraceMs: 99999 }).attentionGraceMs, 10000);
 	assert.equal(normalizeConfig({ attentionGraceMs: 'soon' }).attentionGraceMs, 1500);
+	const game = normalizeConfig({ fullscreenOverlay: true, fullscreenOverlayMs: 99999, fullscreenOverlayCorner: 'BOTTOM-LEFT' });
+	assert.equal(game.fullscreenOverlay, true);
+	assert.equal(game.fullscreenOverlayMs, 15000);
+	assert.equal(game.fullscreenOverlayCorner, 'bottom-left');
+	assert.equal(normalizeConfig({ fullscreenOverlayMs: 1 }).fullscreenOverlayMs, 2000);
+	assert.equal(normalizeConfig({ fullscreenOverlayCorner: 'middle' }).fullscreenOverlayCorner, 'top-right');
 	const styled = normalizeConfig({
 		completionDuration: ' LONG ',
 		attentionDuration: 'forever',
@@ -740,6 +751,199 @@ await test('notifier disposal kills work and ignores a late ready signal', async
 	release();
 	assert.equal(await queued, false);
 	assert.equal(lateSpawns, 0, 'a ready promise resolving after unload must not notify');
+});
+
+function fakeDisplay(initial = 'normal') {
+	let state = initial;
+	const listeners = new Set();
+	let releaseReady;
+	const ready = new Promise((resolve) => { releaseReady = resolve; });
+	let started = false;
+	return {
+		get state() { return state; },
+		ready,
+		start() {
+			if (started) return;
+			started = true;
+			releaseReady();
+		},
+		onStateChange(listener) {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+		setState(next) {
+			state = next;
+			for (const listener of [...listeners]) listener(next);
+		},
+		dispose() { listeners.clear(); releaseReady(); },
+	};
+}
+
+await test('fullscreen overlay uses a silent non-activating payload instead of a Windows toast', async () => {
+	const calls = [];
+	const children = [];
+	const display = fakeDisplay('fullscreen');
+	const notifier = createNotifier(normalizeConfig({ fullscreenOverlay: true, fullscreenOverlayMs: 4200, fullscreenOverlayCorner: 'bottom-right' }), {
+		display,
+		spawn: (command, args) => {
+			const child = fakeToastChild();
+			children.push(child);
+			calls.push({ command, args });
+			return child;
+		},
+		logger: () => {},
+		scriptPath: join(scratch, 'lib', 'notify.ps1'),
+		overlayScriptPath: join(scratch, 'lib', 'overlay.ps1'),
+		powershell: 'stub-powershell',
+		payloadDir: join(scratch, 'spool-overlay')
+	});
+	notifier.notify({ title: 'DSH 任务提醒', body: '已完成：测试', kind: 'completion' });
+	assert.equal(calls.length, 1);
+	const arg = (name) => calls[0].args[calls[0].args.indexOf(name) + 1];
+	assert.equal(arg('-File'), join(scratch, 'lib', 'overlay.ps1'));
+	assert.equal(calls[0].args.includes('-Markup'), false, 'the Windows toast helper must not run in overlay mode');
+	const payload = JSON.parse(readFileSync(arg('-InputFile'), 'utf8'));
+	assert.deepEqual(payload, {
+		title: 'DSH 任务提醒',
+		body: '已完成：测试',
+		durationMs: 4200,
+		corner: 'bottom-right',
+		kind: 'completion'
+	});
+	assert.equal(notifier.inflight.size, 1);
+	children[0].emit('exit', 0, null);
+	assert.equal(notifier.inflight.size, 0);
+	assert.equal(notifier.heldChildren.size, 0);
+	notifier.dispose();
+});
+
+await test('exclusive full screen defers notifications until the desktop is usable', async () => {
+	const calls = [];
+	const display = fakeDisplay('exclusive');
+	const notifier = createNotifier(normalizeConfig({ fullscreenOverlay: true }), {
+		display,
+		spawn: (command, args) => {
+			const child = fakeToastChild();
+			calls.push({ command, args, child });
+			return child;
+		},
+		logger: () => {},
+		scriptPath: join(scratch, 'lib', 'notify.ps1'),
+		overlayScriptPath: join(scratch, 'lib', 'overlay.ps1'),
+		powershell: 'stub-powershell',
+		payloadDir: join(scratch, 'spool-exclusive')
+	});
+	notifier.notify({ title: 'T', body: 'exclusive completion', kind: 'completion' });
+	assert.equal(calls.length, 0, 'no window is spawned over an exclusive game');
+	assert.equal(notifier.deferred.length, 1);
+	display.setState('normal');
+	assert.equal(calls.length, 1, 'queued notification is delivered after returning to desktop');
+	assert.equal(calls[0].args[calls[0].args.indexOf('-File') + 1], join(scratch, 'lib', 'notify.ps1'));
+	assert.equal(notifier.deferred.length, 0);
+	calls[0].child.emit('exit', 0, null);
+	notifier.dispose();
+});
+
+await test('a pending attention overlay becomes a normal clickable reminder after the game exits', async () => {
+	const calls = [];
+	const display = fakeDisplay('fullscreen');
+	const notifier = createNotifier(normalizeConfig({ fullscreenOverlay: true }), {
+		display,
+		spawn: (command, args) => {
+			const child = fakeToastChild();
+			calls.push({ command, args, child });
+			return child;
+		},
+		logger: () => {},
+		scriptPath: join(scratch, 'lib', 'notify.ps1'),
+		overlayScriptPath: join(scratch, 'lib', 'overlay.ps1'),
+		powershell: 'stub-powershell',
+		payloadDir: join(scratch, 'spool-overlay-attention')
+	});
+	const tag = 'dsh' + '5'.repeat(12);
+	notifier.notify({ title: 'Approval', body: '需要授权：bash', kind: 'approval', tag, dismissible: true });
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0].args.includes('-SignalFile'), true);
+	const overlayPayload = JSON.parse(readFileSync(calls[0].args[calls[0].args.indexOf('-InputFile') + 1], 'utf8'));
+	assert.equal(overlayPayload.kind, 'approval');
+	calls[0].child.emit('exit', 0, null);
+	assert.equal(calls.length, 1, 'still in full screen: no desktop toast yet');
+	display.setState('normal');
+	assert.equal(calls.length, 2, 'still pending after returning: issue the normal tagged toast');
+	const toastArgs = calls[1].args;
+	assert.equal(toastArgs[toastArgs.indexOf('-File') + 1], join(scratch, 'lib', 'notify.ps1'));
+	assert.equal(toastArgs[toastArgs.indexOf('-Tag') + 1], tag);
+	assert.equal(notifier.dismissAttention(tag), true);
+	calls[1].child.emit('exit', 0, null);
+	assert.equal(notifier.dismissAttention(tag), false);
+	notifier.dispose();
+});
+
+await test('a deferred attention request cancelled in full screen never produces a toast', async () => {
+	let spawns = 0;
+	const display = fakeDisplay('exclusive');
+	const notifier = createNotifier(normalizeConfig({ fullscreenOverlay: true }), {
+		display,
+		spawn: () => { spawns += 1; return fakeToastChild(); },
+		logger: () => {},
+		scriptPath: join(scratch, 'lib', 'notify.ps1'),
+		overlayScriptPath: join(scratch, 'lib', 'overlay.ps1'),
+		powershell: 'stub-powershell',
+		payloadDir: join(scratch, 'spool-deferred-attention')
+	});
+	const tag = 'dsh' + '6'.repeat(12);
+	notifier.notify({ title: 'Question', body: '需要确认：继续吗？', kind: 'question', tag, dismissible: true });
+	assert.equal(notifier.deferred.length, 1);
+	assert.equal(notifier.dismissAttention(tag), true);
+	display.setState('normal');
+	assert.equal(spawns, 0);
+	assert.equal(notifier.deferred.length, 0);
+	notifier.dispose();
+});
+
+await test('the foreground monitor publishes geometry state changes without touching a process', async () => {
+	const stdout = new PassThrough();
+	const handlers = new Map();
+	let kills = 0;
+	const child = {
+		stdout,
+		on(event, handler) { handlers.set(event, handler); },
+		kill() { kills += 1; }
+	};
+	const monitor = createForegroundMonitor({
+		shell: 'stub-powershell',
+		script: join(scratch, 'lib', 'foreground-state.ps1'),
+		spawnImpl: () => child,
+		intervalMs: 700,
+		startupTimeoutMs: 500,
+	});
+	const seen = [];
+	monitor.onStateChange((state) => seen.push(state));
+	monitor.start();
+	stdout.write('normal\nfullscreen\n');
+	await sleep(5);
+	assert.equal(monitor.state, 'fullscreen');
+	stdout.write('exclusive\n');
+	await sleep(5);
+	assert.equal(monitor.state, 'exclusive');
+	assert.deepEqual(seen, ['fullscreen', 'exclusive']);
+	monitor.dispose();
+	assert.equal(kills, 1);
+	assert.equal(monitor.state, 'exclusive');
+});
+
+await test('overlay helper is non-activating and click-through', () => {
+	const overlay = readFileSync(new URL('../lib/overlay.ps1', import.meta.url), 'utf8');
+	for (const marker of ['WS_EX_NOACTIVATE', 'WS_EX_TOOLWINDOW', 'WS_EX_TRANSPARENT', 'ShowWithoutActivation', 'WM_MOUSEACTIVATE', 'WM_NCHITTEST']) {
+		assert.ok(overlay.includes(marker), `missing overlay protection: ${marker}`);
+	}
+	for (const forbidden of ['SetForegroundWindow(', 'SetFocus(', 'keybd_event(', 'AttachThreadInput(']) {
+		assert.ok(!overlay.includes(forbidden), `overlay must not call ${forbidden}`);
+	}
+	const probe = readFileSync(new URL('../lib/foreground-state.ps1', import.meta.url), 'utf8');
+	for (const forbidden of ['SetForegroundWindow(', 'SetFocus(', 'keybd_event(', 'AttachThreadInput(', 'SendMessage(', 'PostMessage(']) {
+		assert.ok(!probe.includes(forbidden), `state probe must not call ${forbidden}`);
+	}
 });
 
 await test('navigation tokens are single-use and remain valid after the request settles', async () => {

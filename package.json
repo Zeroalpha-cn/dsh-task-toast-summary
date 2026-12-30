@@ -1,8 +1,8 @@
 {
   "name": "dsh-task-toast-summary",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "type": "module",
-  "description": "Windows toast notifications for DeepSeek Harness Desktop: task completion with a one-line summary, plus question and approval reminders.",
+  "description": "Windows toast notifications for DeepSeek Harness Desktop: task completion with a one-line summary, plus question and approval reminders. Optional silent, click-through overlay for borderless/windowed full-screen apps.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -34,7 +34,7 @@
     "tools"
   ],
   "scripts": {
-    "check": "node --check lib/index.js && node --check lib/attention.js && node --check client.js",
+    "check": "node --check lib/index.js && node --check lib/attention.js && node --check lib/display-state.js && node --check client.js",
     "test": "node tools/smoke.mjs",
     "toast": "node tools/send-test-toast.mjs"
   },
@@ -62,6 +62,6 @@
   },
   "meta": {
     "title": "任务完成弹窗（带摘要）（本地开发）",
-    "description": "任务完成时弹出摘要；提问或授权申请仍等待人工处理时提醒一次，点击提醒可直达对应会话。"
+    "description": "任务完成时弹出摘要；提问或授权申请仍等待人工处理时提醒一次，点击提醒可直达对应会话。可选的无边框全屏静音小卡片不抢焦点、鼠标穿透；独占全屏结束后补通知。"
   }
 }

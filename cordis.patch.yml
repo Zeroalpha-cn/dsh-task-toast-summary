@@ -17,3 +17,6 @@
         completionSound: default
         attentionSound: reminder
         dismissResolvedAttention: true
+        fullscreenOverlay: false
+        fullscreenOverlayMs: 6000
+        fullscreenOverlayCorner: top-right
