@@ -7,10 +7,10 @@
  * through injected seams or a scratch DSH_HOME.
  */
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import vm from 'node:vm';
 
 import {
@@ -31,13 +31,21 @@ import {
 	xmlText
 } from '../lib/index.js';
 import {
+	ATTENTION_CLICK_ACK_HEADER,
+	ATTENTION_CLICK_ACK_PATH,
+	ATTENTION_CLICK_DIR,
 	ATTENTION_CLICK_HEADER,
 	ATTENTION_CLICK_PATH,
-	createAttentionClickHandler,
 	createAttentionTracker,
+	attentionTokenDigest,
 	isAttentionToken
 } from '../lib/attention.js';
 import { createForegroundMonitor } from '../lib/display-state.js';
+import {
+	createAttentionClickAckHandler,
+	createAttentionClickHandler,
+	createNavigationHandoff
+} from '../lib/navigation-handoff.js';
 
 const scratch = mkdtempSync(join(tmpdir(), 'dsh-task-toast-summary-smoke-'));
 process.env.DSH_HOME = scratch;
@@ -49,6 +57,141 @@ function deferred() {
 	let reject;
 	const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
 	return { promise, resolve, reject };
+}
+function invokePoll(handler, req) {
+	const out = { status: 0, body: '' };
+	handler(req, {
+		writeHead(status) { out.status = status; },
+		end(body) { out.body = body || ''; }
+	});
+	out.json = out.body ? JSON.parse(out.body) : null;
+	return out;
+}
+function invokeAckRaw(handler, rawBody, extraHeaders = {}) {
+	return new Promise((resolve, reject) => {
+		const req = Readable.from([Buffer.from(rawBody, 'utf8')]);
+		req.method = 'POST';
+		req.headers = {
+			[ATTENTION_CLICK_HEADER]: 'attention-click',
+			'content-type': 'application/json',
+			...extraHeaders
+		};
+		const out = { status: 0, body: '', json: null };
+		handler(req, {
+			writeHead(status) { out.status = status; },
+			end(payload) {
+				out.body = payload || '';
+				try { out.json = out.body ? JSON.parse(out.body) : null; } catch (error) { reject(error); return; }
+				resolve(out);
+			}
+		});
+	});
+}
+function invokeAck(handler, body, extraHeaders = {}) {
+	return invokeAckRaw(handler, JSON.stringify(body), extraHeaders);
+}
+async function createToastClientHarness({ fetchImpl, openSession = async () => {}, visibility = 'visible' }) {
+	const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+	const saved = {
+		window: globalThis.window,
+		document: globalThis.document,
+		fetch: globalThis.fetch,
+		setInterval: globalThis.setInterval,
+		clearInterval: globalThis.clearInterval,
+		dateNow: Date.now,
+		consoleWarn: console.warn
+	};
+	let definition;
+	let cleanup;
+	let intervalClears = 0;
+	const listeners = new Map();
+	const intervals = [];
+	const requests = [];
+	const warnings = [];
+	const clock = { value: 1000000 };
+	const document = {
+		visibilityState: visibility,
+		addEventListener(name, fn) { listeners.set('document:' + name, fn); },
+		removeEventListener(name) { listeners.delete('document:' + name); }
+	};
+	const window = {
+		addEventListener(name, fn) { listeners.set('window:' + name, fn); },
+		removeEventListener(name) { listeners.delete('window:' + name); },
+		__ModuleLoader__: { load(value) { definition = value; } }
+	};
+	const flush = async () => {
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await Promise.resolve();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	};
+	globalThis.window = window;
+	globalThis.document = document;
+	globalThis.fetch = async (url, options) => {
+		requests.push({ url, options });
+		return fetchImpl(url, options);
+	};
+	globalThis.setInterval = (fn) => {
+		intervals.push(fn);
+		return intervals.length;
+	};
+	globalThis.clearInterval = () => { intervalClears += 1; };
+	Date.now = () => clock.value;
+	console.warn = (...args) => { warnings.push(args.join(' ')); };
+	vm.runInThisContext(source, { filename: 'client.js' });
+	const plugin = definition.factory();
+	assert.deepEqual(plugin.inject, ['uiWorkspace']);
+	plugin.apply({
+		uiWorkspace: { openSession },
+		effect(fn) { cleanup = fn(); }
+	});
+	await flush();
+	return {
+		requests,
+		warnings,
+		listeners,
+		intervals,
+		clock,
+		document,
+		async poll() {
+			const fn = intervals[intervals.length - 1];
+			if (fn) fn();
+			await flush();
+		},
+		async event(name) {
+			const fn = listeners.get(name);
+			if (fn) fn();
+			await flush();
+		},
+		finish() {
+			if (cleanup) cleanup();
+			return { intervalClears };
+		},
+		restore() { restoreToastClientGlobals(saved); },
+	};
+}
+function restoreToastClientGlobals(saved) {
+	for (const key of Object.keys(saved)) {
+		if (key === 'dateNow') {
+			Date.now = saved.dateNow;
+		} else if (key === 'consoleWarn') {
+			console.warn = saved.consoleWarn;
+		} else if (saved[key] === undefined) {
+			delete globalThis[key];
+		} else {
+			globalThis[key] = saved[key];
+		}
+	}
+}
+function captureToastClientGlobals() {
+	return {
+		window: globalThis.window,
+		document: globalThis.document,
+		fetch: globalThis.fetch,
+		setInterval: globalThis.setInterval,
+		clearInterval: globalThis.clearInterval,
+		dateNow: Date.now,
+		consoleWarn: console.warn
+	};
 }
 const human = { id: 's1', session: { id: 's1', header: {} } };
 
@@ -129,6 +272,8 @@ function mount(config, sessionHeader = { id: 's1', cwd: 'C:\\work\\demo' }) {
 	};
 	const runtime = apply(ctx, { attentionGraceMs: 0, ...config }, {
 		notifier,
+		// Keep token counts local to this test; persistence has dedicated coverage.
+		attentionTracker: createAttentionTracker({ graceMs: typeof config.attentionGraceMs === 'number' ? config.attentionGraceMs : 0 }),
 		registerBrand: (...args) => { calls.brand.push(args); return { written: true }; },
 		registerClick: (...args) => { calls.click.push(args); return { registered: true }; }
 	});
@@ -151,7 +296,7 @@ function assistantEvent(content, time = 1000) {
 await test('package identity and defaults', () => {
 	assert.equal(name, 'dsh-task-toast-summary');
 	const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-	assert.equal(manifest.version, '1.2.0');
+	assert.equal(manifest.version, '1.2.1');
 	assert.equal(manifest.engines.dsh, '^0.3.0-rc.4 || ^0.4.0-rc.1', 'the DSH compatibility range must keep the 0.4 plugin surface enabled');
 	assert.equal(DEFAULT_CONFIG.title, 'DSH 任务提醒');
 	assert.equal(DEFAULT_CONFIG.summaryChars, 80);
@@ -319,6 +464,7 @@ await test('request observers run ahead of a claiming UI forwarder and see its p
 	const shown = [];
 	const runtime = apply(ctx, { enabled: true, attentionGraceMs: 0 }, {
 		notifier: { notifyWhenReady(input) { shown.push(input); return Promise.resolve(true); }, dispose() {} },
+		attentionTracker: createAttentionTracker({ graceMs: 0 }),
 		registerBrand: () => Promise.resolve(true),
 		registerClick: () => Promise.resolve(true)
 	});
@@ -946,6 +1092,16 @@ await test('overlay helper is non-activating and click-through', () => {
 	}
 });
 
+await test('focus helper can start a fully closed DSH without duplicating a running one', () => {
+	const source = readFileSync(new URL('../lib/focus-window.ps1', import.meta.url), 'utf8');
+	assert.equal((source.match(/Start-Process/g) || []).length, 1, 'launch DSH at most once per click');
+	assert.match(source, /Test-TargetProcessRunning \$targetExe/);
+	assert.match(source, /\$launchSteps \+= 'process-running'/);
+	assert.match(source, /\$steps \+= \$launchSteps/);
+	assert.match(source, /window-timeout/);
+	assert.match(source, /AddSeconds\(20\)/);
+});
+
 await test('navigation tokens are single-use and remain valid after the request settles', async () => {
 	const tracker = createAttentionTracker({ graceMs: 0 });
 	const pending = deferred();
@@ -978,94 +1134,401 @@ await test('expired attention tokens cannot open a session', async () => {
 	tracker.dispose();
 });
 
-await test('click endpoint is trust-fenced, intent-checked, and consumes only one valid target', async () => {
+await test('click handoff offers without consuming and spends only on opened ack', async () => {
 	const tracker = createAttentionTracker({ graceMs: 0 });
-	const pending = deferred();
-	let token = '';
-	tracker.watch({}, { enabled: true, sessionId: 'session-waiting', kind: 'question', onAttention: (value) => { token = value; } }, pending.promise);
-	await sleep(10);
-	const file = join(scratch, 'attention-click-test.txt');
+	const token = tracker.issueNavigation('session-waiting', 'question');
+	const base = mkdtempSync(join(scratch, 'handoff-'));
+	const clickDir = join(base, ATTENTION_CLICK_DIR);
+	const legacy = join(base, 'attention-click.txt');
+	mkdirSync(clickDir, { recursive: true });
+	const file = join(clickDir, token + '.txt');
 	writeFileSync(file, token + '\n');
-	const handler = createAttentionClickHandler({ tracker, clickFile: file });
-	const invoke = (req) => {
-		const out = { status: 0, body: '' };
-		handler(req, { writeHead(status) { out.status = status; }, end(body) { out.body = body || ''; } });
-		out.json = out.body ? JSON.parse(out.body) : null;
-		return out;
-	};
-	const post = { method: 'POST', headers: { [ATTENTION_CLICK_HEADER]: 'attention-click' } };
-	assert.equal(invoke({ method: 'GET', headers: post.headers }).status, 405);
-	assert.equal(existsSync(file), true, 'wrong methods must not consume the handoff');
-	assert.equal(invoke({ method: 'POST', headers: {} }).status, 400);
-	assert.equal(invoke({ method: 'POST', headers: { [ATTENTION_CLICK_HEADER]: 'wrong' } }).status, 400);
+	const handoff = createNavigationHandoff({ tracker, clickFile: legacy, clickDir, log: () => {}, now: () => 1000 });
+	const poll = createAttentionClickHandler({ handoff });
+	const ack = createAttentionClickAckHandler({ handoff });
+	const headers = { [ATTENTION_CLICK_HEADER]: 'attention-click', [ATTENTION_CLICK_ACK_HEADER]: '1' };
+	const post = { method: 'POST', headers };
+	const grantId = attentionTokenDigest(token);
+
+	assert.equal(invokePoll(poll, { method: 'GET', headers }).status, 405);
+	assert.equal(invokePoll(poll, { method: 'POST', headers: {} }).status, 400);
+	assert.equal(invokePoll(poll, { method: 'POST', headers: { [ATTENTION_CLICK_HEADER]: 'wrong' } }).status, 400);
 	assert.equal(existsSync(file), true);
-	const first = invoke(post);
+
+	const first = invokePoll(poll, post);
 	assert.equal(first.status, 200);
-	assert.deepEqual(first.json, { ok: true, target: { sessionId: 'session-waiting', kind: 'question' } });
+	assert.deepEqual(first.json, {
+		ok: true,
+		target: { grantId, sessionId: 'session-waiting', kind: 'question' }
+	});
+	assert.equal(existsSync(file), true, 'offering a click must not consume it');
+	assert.deepEqual(tracker.resolve(token), { sessionId: 'session-waiting', kind: 'question' });
+	assert.deepEqual(invokePoll(poll, post).json, first.json, 'repeating the poll returns the same offer');
+
+	assert.equal((await invokeAck(ack, { grantId, outcome: 'invalid' })).status, 400);
+	assert.equal((await invokeAck(ack, { grantId: 'z'.repeat(64), outcome: 'opened' })).status, 400);
+	assert.equal((await invokeAck(ack, { grantId, outcome: 'failed', message: 'x'.repeat(301) })).status, 400);
+	assert.equal(existsSync(file), true);
+	assert.notEqual(tracker.resolve(token), null);
+
+	const opened = await invokeAck(ack, { grantId, outcome: 'opened' });
+	assert.equal(opened.status, 200);
+	assert.equal(opened.json.ok, true);
 	assert.equal(existsSync(file), false);
-	assert.deepEqual(invoke(post).json, { ok: true, target: null });
-	writeFileSync(file, 'f'.repeat(36));
-	assert.deepEqual(invoke(post).json, { ok: true, target: null }, 'an unknown token must not resolve');
-	assert.equal(existsSync(file), false);
-	pending.resolve();
-	tracker.dispose();
+	assert.equal(tracker.resolve(token), null);
+	assert.deepEqual((await invokeAck(ack, { grantId, outcome: 'opened' })).json, {
+		ok: true, already: true, outcome: 'opened'
+	});
+
+	writeFileSync(join(clickDir, 'malformed.txt'), 'not-a-token\n');
+	writeFileSync(legacy, 'f'.repeat(36) + '\n');
+	assert.deepEqual(invokePoll(poll, post).json, { ok: true, target: null });
+	assert.equal(existsSync(join(clickDir, 'malformed.txt')), false);
+	assert.equal(existsSync(legacy), false, 'unknown tokens must be discarded');
 });
 
-await test('client companion polls with the intent header and opens the waiting session', async () => {
-	const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
-	const saved = {
-		window: globalThis.window,
-		document: globalThis.document,
-		fetch: globalThis.fetch,
-		setInterval: globalThis.setInterval,
-		clearInterval: globalThis.clearInterval
+await test('ack endpoint rejects malformed bodies and missing intent without consuming', async () => {
+	const tracker = createAttentionTracker({ graceMs: 0 });
+	const token = tracker.issueNavigation('session-waiting', 'question');
+	const dir = mkdtempSync(join(scratch, 'ack-'));
+	const clickDir = join(dir, ATTENTION_CLICK_DIR);
+	const file = join(clickDir, token + '.txt');
+	mkdirSync(clickDir, { recursive: true });
+	writeFileSync(file, token + '\n');
+	const handoff = createNavigationHandoff({
+		tracker, clickFile: join(dir, 'attention-click.txt'), clickDir, log: () => {}
+	});
+	const ack = createAttentionClickAckHandler({ handoff });
+	const grantId = attentionTokenDigest(token);
+	const headers = { [ATTENTION_CLICK_HEADER]: 'attention-click' };
+
+	assert.equal(invokePoll(ack, { method: 'GET', headers }).status, 405);
+	assert.equal((await invokeAckRaw(ack, '{}', { [ATTENTION_CLICK_HEADER]: '' })).status, 400);
+	assert.equal((await invokeAckRaw(ack, '{not-json')).status, 400);
+	assert.equal((await invokeAckRaw(ack, '[]')).status, 400);
+	assert.equal((await invokeAckRaw(ack, JSON.stringify({
+		grantId, outcome: 'failed', message: 'x'.repeat(5000)
+	}))).status, 413);
+	assert.equal((await invokeAck(ack, {
+		grantId, outcome: 'failed', message: 'x'.repeat(301)
+	})).status, 400);
+	assert.equal((await invokeAck(ack, { grantId: 'not-a-grant', outcome: 'opened' })).status, 400);
+	assert.equal((await invokeAck(ack, { grantId, outcome: 'maybe' })).status, 400);
+	assert.equal(existsSync(file), true);
+	assert.deepEqual(tracker.resolve(token), { sessionId: 'session-waiting', kind: 'question' });
+});
+
+await test('an old Client still gets the one-shot compatibility behavior', () => {
+	const tracker = createAttentionTracker({ graceMs: 0 });
+	const token = tracker.issueNavigation('legacy-session', 'approval');
+	const dir = mkdtempSync(join(scratch, 'legacy-'));
+	const clickDir = join(dir, ATTENTION_CLICK_DIR);
+	const legacy = join(dir, 'attention-click.txt');
+	mkdirSync(clickDir, { recursive: true });
+	const file = join(clickDir, token + '.txt');
+	writeFileSync(file, token + '\n');
+	const handoff = createNavigationHandoff({ tracker, clickFile: legacy, clickDir, log: () => {} });
+	const poll = createAttentionClickHandler({ handoff });
+	const post = { method: 'POST', headers: { [ATTENTION_CLICK_HEADER]: 'attention-click' } };
+	const target = invokePoll(poll, post).json.target;
+	assert.equal(target.sessionId, 'legacy-session');
+	assert.equal(existsSync(file), false);
+	assert.equal(tracker.resolve(token), null);
+	assert.deepEqual(invokePoll(poll, post).json, { ok: true, target: null });
+});
+
+await test('failed navigation keeps its click, backs off, and lets later clicks pass', async () => {
+	let clock = 1000;
+	const tracker = createAttentionTracker({ graceMs: 0 });
+	const firstToken = tracker.issueNavigation('session-one', 'question');
+	const secondToken = tracker.issueNavigation('session-two', 'approval');
+	const dir = mkdtempSync(join(scratch, 'queue-'));
+	const clickDir = join(dir, ATTENTION_CLICK_DIR);
+	const legacy = join(dir, 'attention-click.txt');
+	mkdirSync(clickDir, { recursive: true });
+	const firstFile = join(clickDir, firstToken + '.txt');
+	const secondFile = join(clickDir, secondToken + '.txt');
+	writeFileSync(firstFile, firstToken + '\n');
+	writeFileSync(secondFile, secondToken + '\n');
+	utimesSync(firstFile, 900, 900);
+	utimesSync(secondFile, 901, 901);
+	const handoff = createNavigationHandoff({
+		tracker, clickFile: legacy, clickDir, now: () => clock, log: () => {}
+	});
+	const poll = createAttentionClickHandler({ handoff });
+	const ack = createAttentionClickAckHandler({ handoff });
+	const post = {
+		method: 'POST',
+		headers: { [ATTENTION_CLICK_HEADER]: 'attention-click', [ATTENTION_CLICK_ACK_HEADER]: '1' }
 	};
-	let definition;
-	let intervalCleared = false;
-	const listeners = new Map();
-	const document = {
-		visibilityState: 'visible', hasFocus: () => true,
-		addEventListener(name, fn) { listeners.set('document:' + name, fn); },
-		removeEventListener(name) { listeners.delete('document:' + name); }
-	};
-	const window = {
-		addEventListener(name, fn) { listeners.set('window:' + name, fn); },
-		removeEventListener(name) { listeners.delete('window:' + name); },
-		__ModuleLoader__: { load(value) { definition = value; } }
-	};
-	const requests = [];
-	const opened = [];
-	let cleanup;
-	try {
-		globalThis.window = window;
-		globalThis.document = document;
-		globalThis.fetch = async (url, options) => {
-			requests.push({ url, options });
-			return { ok: true, json: async () => ({ ok: true, target: { sessionId: 'session-waiting', kind: 'approval' } }) };
-		};
-		globalThis.setInterval = () => 55;
-		globalThis.clearInterval = () => { intervalCleared = true; };
-		vm.runInThisContext(source, { filename: 'client.js' });
-		assert.equal(definition.id, 'dsh-task-toast-summary');
-		const plugin = definition.factory();
-		assert.deepEqual(plugin.inject, ['uiWorkspace']);
-		plugin.apply({
-			uiWorkspace: { openSession: async (id) => { opened.push(id); } },
-			effect(fn) { cleanup = fn(); }
+
+	const first = invokePoll(poll, post).json.target;
+	assert.equal(first.sessionId, 'session-one');
+	const failed = await invokeAck(ack, {
+		grantId: first.grantId, outcome: 'failed', message: 'sessions.retain: unknown session session-one'
+	});
+	assert.equal(failed.json.ok, true);
+	assert.equal(existsSync(firstFile), true);
+	assert.notEqual(tracker.resolve(firstToken), null);
+
+	const second = invokePoll(poll, post).json.target;
+	assert.equal(second.sessionId, 'session-two', 'a failed click in backoff must not block newer clicks');
+	assert.equal((await invokeAck(ack, { grantId: second.grantId, outcome: 'opened' })).json.ok, true);
+	assert.equal(existsSync(secondFile), false);
+	assert.equal(tracker.resolve(secondToken), null);
+
+	assert.deepEqual(invokePoll(poll, post).json, { ok: true, target: null });
+	clock = 2000;
+	const retried = invokePoll(poll, post).json.target;
+	assert.equal(retried.sessionId, 'session-one', 'the retained click becomes available after backoff');
+	assert.equal((await invokeAck(ack, { grantId: retried.grantId, outcome: 'opened' })).json.ok, true);
+	assert.equal(existsSync(firstFile), false);
+	assert.equal(tracker.resolve(firstToken), null);
+});
+
+await test('navigation tokens persist across tracker restarts without storing the raw token', () => {
+	const dir = mkdtempSync(join(scratch, 'tokens-'));
+	const first = createAttentionTracker({ graceMs: 0, tokenDir: dir });
+	const token = first.issueNavigation('persisted-session', 'completion');
+	const files = readdirSync(dir).filter((name) => name.endsWith('.json'));
+	assert.equal(files.length, 1);
+	assert.equal(files[0], attentionTokenDigest(token) + '.json');
+	const stored = readFileSync(join(dir, files[0]), 'utf8');
+	assert.equal(stored.includes(token), false, 'persisted records must not contain the raw capability');
+	assert.equal(JSON.parse(stored).sessionId, 'persisted-session');
+	first.dispose();
+
+	const second = createAttentionTracker({ graceMs: 0, tokenDir: dir });
+	assert.deepEqual(second.resolve(token), { sessionId: 'persisted-session', kind: 'completion' });
+	assert.deepEqual(second.consume(token), { sessionId: 'persisted-session', kind: 'completion' });
+	assert.equal(readdirSync(dir).filter((name) => name.endsWith('.json')).length, 0);
+	second.dispose();
+
+	let clock = 1000;
+	const expiringDir = mkdtempSync(join(scratch, 'tokens-expiring-'));
+	const expiring = createAttentionTracker({ graceMs: 0, ttlMs: 50, tokenDir: expiringDir, now: () => clock });
+	const expiredToken = expiring.issueNavigation('expired-session', 'question');
+	clock += 100;
+	expiring.dispose();
+	const restored = createAttentionTracker({ graceMs: 0, tokenDir: expiringDir, now: () => clock });
+	assert.equal(restored.resolve(expiredToken), null);
+	assert.equal(readdirSync(expiringDir).filter((name) => name.endsWith('.json')).length, 0);
+	restored.dispose();
+});
+
+await test('the Host registers both navigation routes and persists in the configured data directory', async () => {
+	const ctx = makeCtx();
+	const registrations = [];
+	const routeDisposers = [];
+	ctx.inject = (names, callback) => {
+		assert.deepEqual(names, ['webServer']);
+		callback({
+			effect(fn) {
+				const dispose = fn();
+				if (typeof dispose === 'function') routeDisposers.push(dispose);
+				return dispose;
+			},
+			webServer: {
+				register(route) {
+					registrations.push(route);
+					return () => {};
+				}
+			}
 		});
-		await sleep(0);
-		assert.equal(requests.length, 1);
-		assert.equal(requests[0].url, ATTENTION_CLICK_PATH);
-		assert.equal(requests[0].options.method, 'POST');
-		assert.equal(requests[0].options.headers['X-DSH-Task-Toast-Summary'], 'attention-click');
+	};
+	const shown = [];
+	const runtime = apply(ctx, {
+		enabled: true,
+		focusOnClick: true,
+		attentionGraceMs: 0,
+		log: false
+	}, {
+		notifier: {
+			notifyWhenReady(input) { shown.push(input); return Promise.resolve(true); },
+			dispose() {}
+		},
+		registerBrand: () => Promise.resolve(true),
+		registerClick: () => Promise.resolve(true)
+	});
+	assert.equal(registrations.length, 2);
+	const pollRoute = registrations.find((route) => route.path === ATTENTION_CLICK_PATH);
+	const ackRoute = registrations.find((route) => route.path === ATTENTION_CLICK_ACK_PATH);
+	assert.ok(pollRoute && ackRoute, 'both navigation routes must be registered');
+	assert.equal(pollRoute.kind, 'exact');
+	assert.equal(ackRoute.kind, 'exact');
+	assert.equal(pollRoute.auth, 'anonymous');
+	assert.equal(ackRoute.auth, 'anonymous');
+
+	const token = runtime.attention.issueNavigation('integration-session', 'completion');
+	const pluginDir = join(scratch, 'dsh-task-toast-summary');
+	const tokenDir = join(pluginDir, 'navigation-tokens');
+	const tokenFile = join(tokenDir, attentionTokenDigest(token) + '.json');
+	assert.equal(existsSync(tokenFile), true, 'the running plugin must persist issued tokens');
+	const clickDir = join(pluginDir, ATTENTION_CLICK_DIR);
+	mkdirSync(clickDir, { recursive: true });
+	const clickFile = join(clickDir, token + '.txt');
+	writeFileSync(clickFile, token + '\n');
+	const post = {
+		method: 'POST',
+		headers: { [ATTENTION_CLICK_HEADER]: 'attention-click', [ATTENTION_CLICK_ACK_HEADER]: '1' }
+	};
+
+	const target = invokePoll(pollRoute.handler, post).json.target;
+	assert.deepEqual(target, {
+		grantId: attentionTokenDigest(token), sessionId: 'integration-session', kind: 'completion'
+	});
+	assert.equal(existsSync(clickFile), true);
+	const acked = await invokeAck(ackRoute.handler, { grantId: target.grantId, outcome: 'opened' });
+	assert.equal(acked.json.ok, true);
+	assert.equal(existsSync(clickFile), false);
+	assert.equal(existsSync(tokenFile), false);
+	assert.equal(runtime.attention.resolve(token), null);
+	assert.equal(shown.length, 0);
+	for (const dispose of routeDisposers) dispose();
+	ctx.dispose();
+});
+
+await test('Client polls when visible without focus and acknowledges only after navigation', async () => {
+	const grantId = '1'.repeat(64);
+	const opened = [];
+	const saved = captureToastClientGlobals();
+	let harness;
+	try {
+		harness = await createToastClientHarness({
+			fetchImpl: async (url) => {
+				if (url === ATTENTION_CLICK_PATH) {
+					return { ok: true, json: async () => ({ ok: true, target: { sessionId: 'session-waiting', kind: 'approval', grantId } }) };
+				}
+				if (url === ATTENTION_CLICK_ACK_PATH) return { ok: true, json: async () => ({ ok: true }) };
+				return { ok: false, json: async () => ({}) };
+			},
+			openSession: async (id) => { opened.push(id); }
+		});
+		const pollRequest = harness.requests.find((request) => request.url === ATTENTION_CLICK_PATH);
+		const ackRequest = harness.requests.find((request) => request.url === ATTENTION_CLICK_ACK_PATH);
+		assert.equal(harness.document.hasFocus, undefined, 'the Client must not depend on document.hasFocus');
+		assert.equal(pollRequest.options.headers['X-DSH-Task-Toast-Summary'], 'attention-click');
+		assert.equal(pollRequest.options.headers['X-DSH-Task-Toast-Summary-Ack'], '1');
 		assert.deepEqual(opened, ['session-waiting']);
-		cleanup();
-		assert.equal(intervalCleared, true);
-		assert.equal(listeners.size, 0, 'client listeners must be removed on unload');
+		assert.deepEqual(JSON.parse(ackRequest.options.body), { grantId, outcome: 'opened' });
+		assert.deepEqual([...harness.listeners.keys()].sort(), [
+			'document:visibilitychange', 'window:focus', 'window:pageshow'
+		]);
+		const finished = harness.finish();
+		assert.ok(finished.intervalClears >= 1);
+		assert.equal(harness.listeners.size, 0, 'client listeners must be removed on unload');
+		harness = null;
 	} finally {
-		for (const key of Object.keys(saved)) {
-			if (saved[key] === undefined) delete globalThis[key]; else globalThis[key] = saved[key];
-		}
+		if (harness) harness.finish();
+		restoreToastClientGlobals(saved);
+	}
+});
+
+await test('Client retries an unknown-session open and keeps the click until success', async () => {
+	const grantId = '2'.repeat(64);
+	const saved = captureToastClientGlobals();
+	let harness;
+	let openCalls = 0;
+	try {
+		harness = await createToastClientHarness({
+			fetchImpl: async (url) => {
+				if (url === ATTENTION_CLICK_PATH) {
+					return { ok: true, json: async () => ({ ok: true, target: { sessionId: 'session-waiting', kind: 'question', grantId } }) };
+				}
+				if (url === ATTENTION_CLICK_ACK_PATH) return { ok: true, json: async () => ({ ok: true }) };
+				return { ok: false, json: async () => ({}) };
+			},
+			openSession: async () => {
+				openCalls += 1;
+				if (openCalls === 1) throw new Error('sessions.retain: unknown session session-waiting');
+			}
+		});
+		assert.equal(openCalls, 1);
+		const firstAcks = harness.requests
+			.filter((request) => request.url === ATTENTION_CLICK_ACK_PATH)
+			.map((request) => JSON.parse(request.options.body));
+		assert.deepEqual(firstAcks, [{ grantId, outcome: 'failed', message: 'sessions.retain: unknown session session-waiting' }]);
+		assert.equal(harness.requests.filter((request) => request.url === ATTENTION_CLICK_PATH).length, 1);
+		assert.match(harness.warnings.join('\n'), /unknown session session-waiting/);
+
+		await harness.poll();
+		assert.equal(openCalls, 1, 'retry backoff must be honored');
+		harness.clock.value += 500;
+		await harness.poll();
+		assert.equal(openCalls, 2);
+		const ackBodies = harness.requests
+			.filter((request) => request.url === ATTENTION_CLICK_ACK_PATH)
+			.map((request) => JSON.parse(request.options.body));
+		assert.equal(ackBodies.length, 2);
+		assert.deepEqual(ackBodies[1], { grantId, outcome: 'opened' });
+		assert.equal(harness.requests.filter((request) => request.url === ATTENTION_CLICK_PATH).length, 1);
+	} finally {
+		if (harness) harness.finish();
+		restoreToastClientGlobals(saved);
+	}
+});
+
+await test('Client retries a lost success acknowledgement without opening the session again', async () => {
+	const grantId = '3'.repeat(64);
+	const saved = captureToastClientGlobals();
+	let harness;
+	let openCalls = 0;
+	let ackCalls = 0;
+	try {
+		harness = await createToastClientHarness({
+			fetchImpl: async (url) => {
+				if (url === ATTENTION_CLICK_PATH) {
+					return { ok: true, json: async () => ({ ok: true, target: { sessionId: 'session-waiting', kind: 'approval', grantId } }) };
+				}
+				if (url === ATTENTION_CLICK_ACK_PATH) {
+					ackCalls += 1;
+					if (ackCalls === 1) return { ok: false, status: 503, json: async () => ({ ok: false }) };
+					return { ok: true, json: async () => ({ ok: true }) };
+				}
+				return { ok: false, json: async () => ({}) };
+			},
+			openSession: async () => { openCalls += 1; }
+		});
+		assert.equal(openCalls, 1);
+		assert.equal(ackCalls, 1);
+		assert.match(harness.warnings.join('\n'), /acknowledgement failed/);
+		await harness.poll();
+		assert.equal(ackCalls, 1, 'the acknowledgement backoff must be honored');
+		harness.clock.value += 2000;
+		await harness.poll();
+		assert.equal(ackCalls, 2);
+		assert.equal(openCalls, 1, 'a lost success ack must never reopen the session');
+	} finally {
+		if (harness) harness.finish();
+		restoreToastClientGlobals(saved);
+	}
+});
+
+await test('Client waits for page visibility before polling', async () => {
+	const grantId = '4'.repeat(64);
+	const opened = [];
+	const saved = captureToastClientGlobals();
+	let harness;
+	try {
+		harness = await createToastClientHarness({
+			visibility: 'hidden',
+			fetchImpl: async (url) => {
+				if (url === ATTENTION_CLICK_PATH) {
+					return { ok: true, json: async () => ({ ok: true, target: { sessionId: 'session-waiting', kind: 'question', grantId } }) };
+				}
+				if (url === ATTENTION_CLICK_ACK_PATH) return { ok: true, json: async () => ({ ok: true }) };
+				return { ok: false, json: async () => ({}) };
+			},
+			openSession: async (id) => { opened.push(id); }
+		});
+		assert.equal(harness.requests.length, 0);
+		harness.document.visibilityState = 'visible';
+		await harness.event('document:visibilitychange');
+		assert.equal(harness.requests.length, 2);
+		assert.deepEqual(opened, ['session-waiting']);
+	} finally {
+		if (harness) harness.finish();
+		restoreToastClientGlobals(saved);
 	}
 });
 

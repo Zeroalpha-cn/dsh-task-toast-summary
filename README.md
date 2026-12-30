@@ -2,7 +2,7 @@
 
 给 **DeepSeek Harness 桌面版** 加一个右下角通知：一轮任务跑完时，弹窗会告诉你**刚完成了什么**。有权限申请或问题仍在等你处理时，即使你正在别的应用里或看着别的会话，也会提醒。无边框／窗口全屏游戏进行时，还可以改用不抢焦点、鼠标穿透的静音小卡片（默认关闭）。
 
-GitHub 仓库：<https://github.com/Zeroalpha-cn/dsh-task-toast-summary> · [下载 v1.2.0 安装包](https://github.com/Zeroalpha-cn/dsh-task-toast-summary/releases/download/v1.2.0/dsh-task-toast-summary-1.2.0.zip)
+GitHub 仓库：<https://github.com/Zeroalpha-cn/dsh-task-toast-summary> · [下载 v1.2.1 安装包](https://github.com/Zeroalpha-cn/dsh-task-toast-summary/releases/download/v1.2.1/dsh-task-toast-summary-1.2.1.zip)
 
 > **安装时请先看 [INSTALL.md](INSTALL.md)。** 解压后的目录应叫 `dsh-task-toast-summary`，不要放到 `.dsh\profiles\desktop` 里面，也不要给目录名加版本号。
 
@@ -23,7 +23,11 @@ GitHub 仓库：<https://github.com/Zeroalpha-cn/dsh-task-toast-summary> · [下
 > **DSH 任务提醒**  
 > 已完成：已完成后端接入，并补齐了三个渠道的签名。
 
-点**任意一条横幅**（任务完成、询问或授权），除了把 DSH 窗口拉到前台（最小化也会恢复），还会直接打开产生这条提醒的那个会话。完成通知同样带有该会话的一次性导航令牌；询问/授权请求即使已经回答，回到原会话仍然有效。若 Client 未加载、令牌过期/已用、会话无法打开或当前 DSH 无法导航，则退回为只聚焦窗口。点击通知**只导航，不批准、不回答**。聚焦目标按注册时记录的 DSH 可执行文件匹配，不会因为浏览器或编辑器标题里也有 `DSH` 就误拉别的窗口。
+点**任意一条横幅**（任务完成、询问或授权），除了把 DSH 窗口拉到前台（最小化也会恢复；DSH 已完全退出时会启动它），还会直接打开产生这条提醒的那个会话。完成通知同样带有该会话的一次性导航令牌；询问/授权请求即使已经回答，回到原会话仍然有效。
+
+导航采用**成功后才确认**的交接：Client 只在真正打开会话后确认并消费令牌。DSH 刚启动、会话列表尚未加载等暂时失败不会丢掉这次点击，会短时重试；Host 或插件重载后，24 小时内尚未使用的令牌仍保留。连续点击的通知分别排队，不会互相覆盖。Client 在页面可见时持续轮询，不要求 DSH 当时正好有输入焦点。若会话最终无法打开、令牌过期或已被使用，仍会保留“只把 DSH 拉到前台”的兜底。点击通知**只导航，不批准、不回答**。聚焦目标按注册时记录的 DSH 可执行文件匹配，不会因为浏览器或编辑器标题里也有 `DSH` 就误拉别的窗口。
+
+升级到 `1.2.1` 之前已经弹出的通知只有旧 Host 内存里的令牌，升级或插件重载后无法补回；升级后新产生的通知才会使用持久令牌和确认交接。
 
 子会话（`origin: subagent`）不提醒：DSH 当前把子代理的授权固定为自动拒绝，也不允许它直接向用户提问，所以这类后台工作不会产生可批准或可回答的人工请求。side conversation 和 rewind 会话仍是用户会话，会正常提醒。
 
@@ -102,7 +106,7 @@ dsh plugin --profile desktop add "<解压后的插件目录>"
 | `summaryChars` | `80` | 摘要最多多少字（20–180） |
 | `detailChars` | `60` | 问题、工具名及申请原因合计最多多少字（20–180） |
 | `title` | `DSH 任务提醒` | 通知发送者显示名 |
-| `focusOnClick` | `true` | 点任意横幅拉起 DSH，并尝试直达产生这条提醒的会话；导航失败时仍只聚焦 |
+| `focusOnClick` | `true` | 点任意横幅拉起 DSH（完全退出时会启动它），并尝试直达产生这条提醒的会话；导航最终失败时仍只聚焦 |
 | `registerAppId` | `true` | 注册通知署名，避免显示成 Windows PowerShell |
 | `appId` | `Dsh.TaskToastSummary.Notify` | 通知署名 ID |
 | `icon` | `''` | 自定义图标路径，留空自动找 DSH 图标 |
@@ -120,6 +124,7 @@ dsh plugin --profile desktop add "<解压后的插件目录>"
 
 ```bash
 node tools/smoke.mjs                 # 离线测试，不弹窗、不写注册表
+npm run test:launcher                # Windows 启动器集成测试，只使用临时 HKCU 测试键
 node tools/send-test-toast.mjs "测试" # 走插件自己的链路真弹一条
 node tools/send-test-toast.mjs "待处理提醒" --duration long --sound reminder
 ```
@@ -134,13 +139,13 @@ node tools/send-test-toast.mjs "待处理提醒" --duration long --sound reminde
 
 ## 权限与改动
 
-- 在 `%USERPROFILE%\.dsh\dsh-task-toast-summary\` 写诊断日志、通知暂存、点击处理器副本，以及只含随机点击令牌的临时交接文件。
+- 在 `%USERPROFILE%\.dsh\dsh-task-toast-summary\` 写诊断日志、通知暂存、点击处理器副本、逐次点击的队列文件、启动器日志，以及 24 小时内的导航令牌记录。令牌记录只存 SHA-256 摘要、目标会话、类型和过期时间，不存原始令牌；待处理点击文件只含该条随机令牌，成功导航或过期后删除。
 - 在 `HKCU\Software\Classes\AppUserModelId\Dsh.TaskToastSummary.Notify` 写显示名和图标，让通知署名不是 PowerShell。
-- 在 `HKCU\Software\Classes\dsh-task-toast-summary` 注册点击协议，实现点横幅拉起窗口。
+- 在 `HKCU\Software\Classes\dsh-task-toast-summary` 注册点击协议，实现点横幅拉起窗口；DSH 已完全退出时会由已注册的桌面版可执行文件启动一次。正在运行的 DSH 不会被重复启动。
 - 普通通知每次启动一个 `powershell.exe`（约 1 秒）并退出，最多 3 个并发；可自动收起的提问/授权提醒会保留一个轻量 PowerShell 助手，持有该条 `ToastNotification` 直到请求处理完或被关闭，再用它收起屏幕横幅并从操作中心删除，随后退出。插件停用或重载时会终止自己的助手；通过关闭按钮或等待自然消失的提醒也会被清理。
 - 插件热重载或停用时注销自己的监听、取消尚未发送的通知；不会因多次重载而重复弹窗。
 - 开启 `fullscreenOverlay` 后，插件会保持一个只读的 PowerShell 辅助进程，约每 0.7 秒查询一次前台窗口是否铺满所在显示器及 Windows 的提示状态；它不附加、不调试、不向任何进程发送消息。全屏提示卡片由另一个短时 PowerShell 进程绘制，卡片关闭或超时后进程退出。两者随插件停用或重载一起结束。
-- 在 DSH 现有的本机 Web 服务注册同源路由 `POST /dsh-task-toast-summary/attention-click`，使用仅限一次性令牌的匿名准入以兼容桌面版的 IPC fetch 桥；DSH 的来源检查仍然生效。它把有效期内（24 小时）尚未使用的随机点击令牌一次性换成对应会话的 ID，桌面版 Client 随后调用公开的会话导航入口。令牌只够查看一个会话，不授予审批或回答权限。Client 只在 DSH 窗口可见且聚焦时轮询，不新开端口。
+- 在 DSH 现有的本机 Web 服务注册同源路由 `POST /dsh-task-toast-summary/attention-click` 与 `POST /dsh-task-toast-summary/attention-click/ack`，使用仅限导航令牌的匿名准入以兼容桌面版的 IPC fetch 桥；DSH 的来源检查仍然生效。前者只提供待处理的会话候选，不消费令牌；后者只在 Client 确认会话已打开后消费令牌并删除对应点击文件。确认失败时保留点击和令牌，供短时重试或稍后再次点击。服务端只接受自己保存的候选标识，不接受 Client 提交任意会话 ID。令牌只够查看一个会话，不授予审批或回答权限。Client 在页面可见时轮询，不要求窗口有输入焦点，不新开端口。
 - **不联网、不需要管理员权限、不干预审批或提问结果。** 自动收起只在请求已经结束后清理对应提醒，不读取或替代你的选择。
 
 关掉署名：`registerAppId: false`；关掉点击激活：`focusOnClick: false`。

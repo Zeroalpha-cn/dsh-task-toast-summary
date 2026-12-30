@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-toast-summary",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "type": "module",
   "description": "Windows toast notifications for DeepSeek Harness Desktop: task completion with a one-line summary, plus question and approval reminders. Optional silent, click-through overlay for borderless/windowed full-screen apps.",
   "license": "MIT",
@@ -34,8 +34,9 @@
     "tools"
   ],
   "scripts": {
-    "check": "node --check lib/index.js && node --check lib/attention.js && node --check lib/display-state.js && node --check client.js",
+    "check": "node --check lib/index.js && node --check lib/attention.js && node --check lib/navigation-handoff.js && node --check lib/display-state.js && node --check client.js",
     "test": "node tools/smoke.mjs",
+    "test:launcher": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/test-launcher.ps1",
     "toast": "node tools/send-test-toast.mjs"
   },
   "keywords": [

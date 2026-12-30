@@ -52,17 +52,9 @@ public class DshWinNotifyFocusNative {
 }
 '@
 
-$VK_MENU = 0x12
-$KEYEVENTF_KEYUP = 0x0002
-$attached = $false
-$altDown = $false
-$myThread = 0
-$fgThread = 0
-$exitCode = 4
-
-try {
+function Get-VisibleWindows {
   $script:found = New-Object System.Collections.ArrayList
-  $cb = [DshWinNotifyFocusNative+EnumProc]{
+  $enum = [DshWinNotifyFocusNative+EnumProc]{
     param([IntPtr]$h, [IntPtr]$l)
     try {
       if ([DshWinNotifyFocusNative]::IsWindowVisible($h)) {
@@ -94,19 +86,19 @@ try {
     } catch { }
     return $true
   }
-  [void][DshWinNotifyFocusNative]::EnumWindows($cb, [IntPtr]::Zero)
+  [void][DshWinNotifyFocusNative]::EnumWindows($enum, [IntPtr]::Zero)
+  return @($script:found)
+}
 
-  $all = @($script:found)
-  $targetExe = ''
-  if ($TargetExecutable -and $TargetExecutable.Trim().Length -gt 0) { $targetExe = $TargetExecutable.Trim().Trim('"') }
+function Get-DshCandidates {
+  param([object[]]$All, [string]$TargetExe)
   $candidates = @()
-
-  if ($targetExe.Length -gt 0) {
+  if ($TargetExe.Length -gt 0) {
     $targetFull = ''
     $targetLeaf = ''
-    try { $targetFull = [System.IO.Path]::GetFullPath($targetExe) } catch { }
-    try { $targetLeaf = [System.IO.Path]::GetFileNameWithoutExtension($targetExe) } catch { }
-    foreach ($item in $all) {
+    try { $targetFull = [System.IO.Path]::GetFullPath($TargetExe) } catch { }
+    try { $targetLeaf = [System.IO.Path]::GetFileNameWithoutExtension($TargetExe) } catch { }
+    foreach ($item in $All) {
       $owned = $false
       if ($item.Path -and $targetFull) {
         try {
@@ -122,11 +114,83 @@ try {
   } else {
     # Compatibility for manual invocation: only a title match is available when
     # no owning executable was recorded. Normal toast activation always passes it.
-    $candidates = @($all | Where-Object { Test-TitleMatch ([string]$_.Title) })
+    $candidates = @($All | Where-Object { Test-TitleMatch ([string]$_.Title) })
+  }
+  return @($candidates)
+}
+
+function Test-TargetProcessRunning([string]$TargetExe) {
+  $targetLeaf = ''
+  $targetFull = ''
+  try { $targetLeaf = [System.IO.Path]::GetFileNameWithoutExtension($TargetExe) } catch { }
+  try { $targetFull = [System.IO.Path]::GetFullPath($TargetExe) } catch { }
+  if (-not $targetLeaf -or -not $targetFull) { return $false }
+  $processes = @()
+  try { $processes = @(Get-Process -Name $targetLeaf -ErrorAction SilentlyContinue) } catch { }
+  foreach ($process in $processes) {
+    try {
+      $path = [string]$process.Path
+      if ($path -and [System.StringComparer]::OrdinalIgnoreCase.Equals([System.IO.Path]::GetFullPath($path), $targetFull)) {
+        return $true
+      }
+    } catch { }
+  }
+  return $false
+}
+
+$VK_MENU = 0x12
+$KEYEVENTF_KEYUP = 0x0002
+$attached = $false
+$altDown = $false
+$myThread = 0
+$fgThread = 0
+$exitCode = 4
+
+try {
+  $all = @(Get-VisibleWindows)
+  $targetExe = ''
+  if ($TargetExecutable -and $TargetExecutable.Trim().Length -gt 0) { $targetExe = $TargetExecutable.Trim().Trim('"') }
+  $candidates = @(Get-DshCandidates -All $all -TargetExe $targetExe)
+  $launchSteps = @()
+
+  # If DSH has been fully closed, clicking its toast may launch it once. A running
+  # process is never duplicated; we wait briefly for its window instead.
+  if ($candidates.Count -eq 0 -and $targetExe.Length -gt 0) {
+    $running = Test-TargetProcessRunning $targetExe
+    $waitForWindow = $running
+    if (-not $running) {
+      if (Test-Path -LiteralPath $targetExe -PathType Leaf) {
+        try {
+          $launched = Start-Process -FilePath $targetExe -PassThru
+          $launchSteps += ("launched=" + $launched.Id)
+          $waitForWindow = $true
+          Write-Log ("launching target=[" + $targetExe + "] pid=" + $launched.Id)
+        } catch {
+          $launchSteps += 'launch-failed'
+          Write-Log ("launch-failed target=[" + $targetExe + "] error=" + $_.Exception.Message)
+        }
+      } else {
+        $launchSteps += 'target-missing'
+      }
+    } else {
+      $launchSteps += 'process-running'
+    }
+
+    if ($waitForWindow) {
+      $deadline = (Get-Date).AddSeconds(20)
+      while ($candidates.Count -eq 0 -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 700
+        $all = @(Get-VisibleWindows)
+        $candidates = @(Get-DshCandidates -All $all -TargetExe $targetExe)
+      }
+      if ($candidates.Count -gt 0) { $launchSteps += 'window-ready' }
+      else { $launchSteps += 'window-timeout' }
+    }
   }
 
   if ($candidates.Count -eq 0) {
-    Write-Log ('no-window target=[' + $targetExe + '] visibleTitled=' + $all.Count)
+    $launchText = if ($launchSteps.Count -gt 0) { ' launch=[' + ($launchSteps -join ' ') + ']' } else { '' }
+    Write-Log ('no-window target=[' + $targetExe + '] visibleTitled=' + $all.Count + $launchText)
     $exitCode = 3
   } else {
     $fg = [DshWinNotifyFocusNative]::GetForegroundWindow()
@@ -146,6 +210,7 @@ try {
 
     $myThread = [DshWinNotifyFocusNative]::GetCurrentThreadId()
     $steps = @()
+    if ($launchSteps.Count -gt 0) { $steps += $launchSteps }
     $ok = [DshWinNotifyFocusNative]::SetForegroundWindow($h)
     $steps += "SetForegroundWindow=$ok"
 

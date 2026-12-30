@@ -1,4 +1,4 @@
-# 安装 dsh-task-toast-summary 1.2.0
+# 安装 dsh-task-toast-summary 1.2.1
 
 面向 **DeepSeek Harness 官方桌面版（Windows）**，兼容 DSH `0.3.0-rc.4` 系列与 `0.4.0-rc.1` 起的 `0.4` 版本（包含 `0.4.0-rc.2`）。不需要管理员权限，也不需要联网。
 
@@ -14,7 +14,7 @@
 ## 最简单的安装方法
 
 1. **完全退出 DSH 桌面版**（托盘图标也要退出）。
-2. 把 `dsh-task-toast-summary-1.2.0.zip` 解压到一个固定且不会被清理的位置，例如：`C:\DSHPlugins\dsh-task-toast-summary`。解压后该目录里应直接看到 `package.json`、`install.cmd` 和 `lib`。
+2. 把 `dsh-task-toast-summary-1.2.1.zip` 解压到一个固定且不会被清理的位置，例如：`C:\DSHPlugins\dsh-task-toast-summary`。解压后该目录里应直接看到 `package.json`、`install.cmd` 和 `lib`。
 3. 双击解压目录里的 **`install.cmd`**。它会调用 DSH 的官方命令，把当前目录作为本地插件登记到 desktop profile。
 4. 脚本结束后重新打开 DSH 桌面版，在「插件」里确认出现 `dsh-task-toast-summary`，且不再显示「包不可用」。
 
@@ -36,7 +36,7 @@ dsh plugin --profile desktop add "C:\DSHPlugins\dsh-task-toast-summary"
 
 ## 验证
 
-- 插件页应显示 `dsh-task-toast-summary-1.2.0`（标识仍是 `dsh-task-toast-summary`），状态正常。
+- 插件页应显示 `dsh-task-toast-summary-1.2.1`（标识仍是 `dsh-task-toast-summary`），状态正常。
 - 让 DSH 完成一个小任务，右下角应出现「DSH 任务提醒」；点击通知应打开产生该通知的会话。
 - 在解压目录里也可以运行 `node tools/send-test-toast.mjs "测试一下"` 发一条测试通知。
 - 如果系统通知被关闭，到 Windows「设置 → 系统 → 通知」允许「DSH 任务提醒」。
@@ -48,12 +48,12 @@ dsh plugin --profile desktop add "C:\DSHPlugins\dsh-task-toast-summary"
 - **检查插件是否已经登记**：运行 `dsh plugin --profile desktop list`，或看 DSH 插件页。
 - **卸载异常条目**：优先在 DSH 插件页对 `dsh-task-toast-summary-1.0.3` 点「卸载」。命令行可运行 `dsh plugin --profile desktop remove dsh-task-toast-summary-1.0.3`。
 - **通知没有文字/听不到等系统问题**：查看 `%USERPROFILE%\.dsh\dsh-task-toast-summary\log.ndjson`。
-- **点击提醒只聚焦、不切换会话**：确认加载的是本版 Client 模块，并刷新或完全重启 DSH。
+- **点击提醒只聚焦、不切换会话**：确认加载的是本版 Client 模块，并刷新或完全重启 DSH。本版会先确认导航成功再消费令牌；如果仍未跳转，请查看 `%USERPROFILE%\.dsh\dsh-task-toast-summary\log.ndjson` 里是否有 `navigation failed`、`navigation opened`，以及 `launcher.log` 中协议/入队是否成功。正常已使用的旧通知再次点击本来就只能聚焦。
 
 ## 它会改动什么
 
 - `%USERPROFILE%\.dsh\profiles\desktop`：通过 DSH 官方插件机制登记本地插件链接。
-- `%USERPROFILE%\.dsh\dsh-task-toast-summary\`：日志、通知暂存、点击处理器副本与一次性导航令牌交接文件。
+- `%USERPROFILE%\.dsh\dsh-task-toast-summary\`：日志、通知暂存、点击处理器副本、逐次点击队列、启动器日志与 24 小时内的导航令牌记录（原始令牌不落盘，仅保存摘要；待处理点击文件含令牌）。
 - 当前用户注册表中的通知署名与自定义点击协议。
 - 开启全屏小卡片后，会有一个只读的前台窗口状态探测 PowerShell 进程（约 0.7 秒一次）和一个短时绘制卡片的小窗口进程；它们不注入、不附加游戏进程，不抢焦点、不模拟键鼠或向游戏发送消息。
 - 不联网、不写系统目录、不需要管理员权限，也不修改审批或回答结果。
